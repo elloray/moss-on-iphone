@@ -1,0 +1,15 @@
+MOSS on iPhone
+Copyright (c) 2026 elloray and contributors
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Upstream Attributions:
+1. OpenMOSS-Team / MOSI.AI — MOSS-Transcribe-Diarize
+   https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize
+   Licensed under the Apache License, Version 2.0.
+   The upstream model license includes the notice "Copyright 2024 Alibaba Cloud".
+   Model weights are distributed separately.
+
+2. Apple Inc. — apple/coreai-models
+   https://github.com/apple/coreai-models
+   Licensed under the BSD 3-Clause License (used as a build-time model conversion dependency).
