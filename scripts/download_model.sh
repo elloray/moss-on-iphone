@@ -5,7 +5,7 @@ set -euo pipefail
 DEST="${1:-./models/moss-transcribe-diarize-0.9b}"
 HOST="${HF_ENDPOINT:-https://huggingface.co}"
 REPO_ID="Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE"
-REVISION="454bfeca944f28c736254311cd2cc622ced4b072"
+REVISION="56236d410689ee5c99243761c491810ddee2f0e9"
 BASE="${HOST%/}/$REPO_ID/resolve/$REVISION/v1/moss-transcribe-diarize-0.9b"
 
 python3 - "$DEST" "$BASE" <<'PY'
@@ -46,7 +46,7 @@ def fetch(rel, expected):
 
 
 # Authenticate the manifest before using any of its paths, including on mirrors.
-manifest_path = fetch("echo-model.json", "fd583cd57e421bd96257623729170b35a485f35196b11041cd87b54f7789def5")
+manifest_path = fetch("echo-model.json", "71db59f2ffd5e1bae0898331e2a1db12c8b0f2fa18688f6aceadfc9e368f0437")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 fetch("LICENSE", "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e")
 fetch("SOURCE.txt", "c1578e322a7db5520ce29be30fef54d43f4e18a6bbb88d89f34bf721c6cb566a")

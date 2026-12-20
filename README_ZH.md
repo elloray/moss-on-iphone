@@ -11,7 +11,7 @@
 ## 核心规格一览
 
 - **上游模型**：[`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)（`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`，Apache-2.0）
-- **整包体积**：**`903.2 MiB`**（`947,050,660` 字节）
+- 10 个模型文件合计 **`903.2 MiB`**（`947,068,020` 字节）。
 - **上下文窗口**：**`2048` tokens**（每窗约 55–60 秒，导出脚本另支持 `1024` / `4096`）
 - **目标硬件**：8 GB+ iPhone（iPhone 15 Pro / 16 / 17 / 18 Pro，iOS 27+）与 Apple Silicon Mac（macOS 27+）。流式解析器、净化器、分词器与 80-mel 前端可独立运行于 **iOS 17+ / macOS 14+**
 - **内存占用**：常驻 `~1.16 GiB` · 活跃中位 `1,881 MiB` · 峰值 `2,333 MiB`（`mmap` int8 词嵌入常驻 `< 3 MiB`）
@@ -110,7 +110,9 @@ cd moss-on-iphone
 ./scripts/download_model.sh
 ```
 
-脚本从 [Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE) 下载固定版本的权重，校验清单和每个文件的 SHA-256。已有相同模型时，可用 `./scripts/download_model.sh /已有模型目录` 跳过校验通过的文件。使用国内镜像时，在命令前加 `HF_ENDPOINT=https://hf-mirror.com`。
+脚本从 [Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/56236d410689ee5c99243761c491810ddee2f0e9/v1/moss-transcribe-diarize-0.9b) 下载固定版本的融合解码模型包，校验清单和每个文件的 SHA-256。使用国内镜像时，在命令前加 `HF_ENDPOINT=https://hf-mirror.com`。
+
+原地升级旧版模型包时，先更新 Swift 推理库，再运行 `./scripts/download_model.sh /已有模型目录`。脚本只下载缺失或有变化的文件。命令行工具加载融合解码器后，`[ready]` 日志会显示 `fused=true`。
 
 ### 2. 在 Mac 上转写一段录音
 
@@ -264,7 +266,7 @@ x_scaled = x / m                                     # 1/m >= 2.44e-4（高于 F
 <details>
 <summary><strong>3. 部署、性能与运行时保护须知</strong></summary>
 
-- **务必使用 `-O`（`Release`）构建测速与发布**：未优化的 `-Onone` Debug 构建会让 CPU 侧 `151,936` 词表的 `Float16` argmax 循环慢约 15 倍。
+- **测速和发布时使用 `-O`（`Release`）构建**。融合解码器在 ANE 上执行 argmax。旧版模型包仍由 CPU 遍历 151,936 个候选值，Debug 构建下这一步会明显变慢。
 - **首次冷编译耗时与缓存策略**：设备首次加载 `.aimodel` 时，Core AI 会将其编译为硬件专属 ANE 字节码（约 2–3 分钟；引擎会先编译较重的 Decoder 再加载 Encoder 以压低 8 GB 机型峰值内存），并持久化写入 `AIModelCache.default`，之后每次热加载仅需 `261–358 ms`。后台短任务请传 `MossLoadOptions(allowCompile: false)` 避免后台触发冷编译超时。
 - **内置解码防护**：
   - 按音频时长动态缩放 Token 上限（`min(1024, max(128, ceil(秒数 * 28)))`），避免短噪音段空转；

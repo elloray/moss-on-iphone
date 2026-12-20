@@ -11,7 +11,7 @@ This is my personal port from Echo. It includes the `MossCoreAI` Swift library, 
 ## At a Glance
 
 - **Upstream Model**: [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`, Apache-2.0)
-- **Total Bundle Size**: **`903.2 MiB`** (`947,050,660` bytes)
+- The 10 model files total **`903.2 MiB`** (`947,068,020` bytes).
 - **Context Length**: **`2048` tokens** (about 55–60s per window, also exportable at `1024` / `4096`)
 - **Target Hardware**: 8 GB+ iPhone (iOS 27+) or Apple silicon Mac (macOS 27+). The streaming parser, sanitizer, tokenizer, and 80-mel frontend work standalone on **iOS 17+ / macOS 14+**
 - **Memory Footprint**: `~1.16 GiB` warm resident · `1,881 MiB` median active · `2,333 MiB` peak (`mmap` int8 embeddings `< 3 MiB` RAM)
@@ -110,7 +110,9 @@ cd moss-on-iphone
 ./scripts/download_model.sh
 ```
 
-The script pins the [Hugging Face weights](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE) and checks the SHA-256 of the manifest and each file. If you already have this bundle, run `./scripts/download_model.sh /path/to/existing/bundle` to reuse verified files. To use the China mirror, prefix the command with `HF_ENDPOINT=https://hf-mirror.com`.
+The script downloads the [fused decoder bundle on Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/56236d410689ee5c99243761c491810ddee2f0e9/v1/moss-transcribe-diarize-0.9b) and checks the SHA-256 of the manifest and each file. To use the China mirror, prefix the command with `HF_ENDPOINT=https://hf-mirror.com`.
+
+To upgrade an existing bundle in place, update the Swift runtime first, then run `./scripts/download_model.sh /path/to/existing/bundle`. The script downloads only missing or changed files. When the CLI loads the fused decoder, its `[ready]` line shows `fused=true`.
 
 ### 2. Transcribe a recording on Mac
 
@@ -268,7 +270,7 @@ This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic rang
 <details>
 <summary><strong>3. Deployment, Performance & Runtime Safeguards</strong></summary>
 
-- **Build with `-O` (`Release`)**: Running `MossCoreAIEngine` in unoptimized `-Onone` Debug makes the CPU-side `151,936`-vocab `Float16` argmax loop ~15× slower. Always evaluate speed and ship with `-O`.
+- **Build with `-O` (`Release`)** for benchmarks and deployment. The fused decoder runs argmax on the ANE. Legacy bundles still use a CPU loop over 151,936 logits, which runs much slower in Debug builds.
 - **First-Run Cold ANE Specialization**: On the very first load on a device, Core AI compiles `.aimodel` into hardware-specific ANE bytecode (~2–3 minutes total; decoder is specialized first before loading the encoder to minimize peak RAM on 8 GB iPhones) and persists it in `AIModelCache.default`. Subsequent reloads take `261–358 ms`. For short background tasks, pass `MossLoadOptions(allowCompile: false)` so uncached compiles never exhaust background time.
 - **Built-in Decode Guardrails**:
   - Duration-scaled token budget (`min(1024, max(128, ceil(seconds * 28)))`) prevents runaway decoding on short noise clips.
