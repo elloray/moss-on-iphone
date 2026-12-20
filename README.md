@@ -1,38 +1,75 @@
+<div align="center">
+
 # MOSS on iPhone
 
-[中文文档](README_ZH.md) · [Quick start](#quick-start) · [English and Chinese prompts](#prompt--output-format) · [Model weights](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE)
+**100%-ANE on-device speech transcription & multi-speaker diarization for iPhone and Apple silicon.**
 
-I wanted to turn conversations recorded on my Apple Watch into a transcript that shows **who said what, and when**, without uploading the audio. So I ported [MOSS-Transcribe-Diarize 0.9B](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) to the Apple Neural Engine on my iPhone.
+Swift Package (`MossCoreAI`) · macOS CLI (`moss-cli`) · Reproducible Core AI Exporter
 
-This is the production port I run in Echo, going well beyond a plain Core AI weight conversion. To make a 0.9B diarized speech model run reliably on an iPhone in both foreground and background, this repo adds several key engineering pieces: fixing Apple ANE's FP16 subnormal flush-to-zero collapse (`SafeFTZMaxAbsRMSNorm`), fusing `causal_mask` + 6-bit `lm_head` + two-stage FP16 argmax into a single 100%-ANE decode graph to avoid iOS background CPU/GPU throttling, staggered encoder/decoder loading (`--staggered`, cutting peak RAM by ~350–450 MiB with zero accuracy loss), a suffix audio anchor bridge (`MossSuffixAnchorBridge`) for native cross-chunk `[S01]` / `[S02]` speaker continuity without an external voiceprint model, plus a regex-free streaming parser, loop/hallucination guardrails, and a native 80-mel frontend.
+**English** · [简体中文](README_ZH.md)
 
-The repository includes the `MossCoreAI` Swift library, a Mac command-line tool (`moss-cli`), and the reproducible exporter. Once you have the **903.2 MiB** model, Core AI runs completely offline on iPhone and Apple silicon Macs, keeping separate speaker labels and overlapping timestamps when people talk over each other.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb.svg" alt="License: Apache-2.0" height="20" /></a>
+  <a href="Package.swift"><img src="https://img.shields.io/badge/Swift-6%20%7C%20iOS%2027%2B%20%7C%20macOS%2027%2B-ea580c.svg" alt="Swift 6 | iOS 27+ | macOS 27+" height="20" /></a>
+  <a href="#model-bundle-architecture"><img src="https://img.shields.io/badge/Core%20AI-100%25%20ANE%20Fused-7c3aed.svg" alt="Core AI: 100% ANE Fused" height="20" /></a>
+  <a href="https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE"><img src="https://img.shields.io/badge/Bundle-903.2%20MiB-0284c7.svg" alt="Bundle: 903.2 MiB" height="20" /></a>
+  <a href="#benchmarks--device-verification"><img src="https://img.shields.io/badge/iPhone%2018%20Pro-8.2%C3%97%20RT%20(RTF%200.122)-16a34a.svg" alt="iPhone 18 Pro: 8.2x RT" height="20" /></a>
+</p>
 
----
+[Why MOSS on iPhone](#why-moss-on-iphone) · [Benchmarks](#benchmarks--device-verification) · [Quick Start](#quick-start) · [Architecture](#model-bundle-architecture) · [Engineering Notes](#engineering-notes)
 
-## At a Glance
-
-- **Upstream Model**: [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`, Apache-2.0)
-- **Bundle Size**: 10 model files totaling **`903.2 MiB`** (`947,068,020` bytes)
-- **Context Length**: **`2048` tokens** (about 55–60s per window, also exportable at `1024` / `4096`)
-- **Target Hardware**: 8 GB+ iPhone (iOS 27+) or Apple silicon Mac (macOS 27+). The streaming parser, sanitizer, tokenizer, 80-mel frontend, and suffix anchor bridge work standalone on **iOS 17+ / macOS 14+**
-- **100%-ANE Fused Decode**: In-graph FP16 `causal_mask` + 28-layer `SafeFTZMaxAbsRMSNorm` + 6-bit single-row `lm_head` + two-stage FP16 argmax (`1187 × 128`) in one `mps.fullyPlacedOnANE` + `mps.noGPUActivity` region — halves per-token ANE dispatches, eliminates 304 KB logits readback + CPU argmax, and avoids iOS background CPU/GPU throttling
-- **Memory Footprint & Staggered Mode**: `~1.16 GiB` warm resident · `1,881 MiB` median active · `2,333 MiB` peak (`mmap` int8 embeddings `< 3 MiB` RAM). Enable **`staggeredComponents: true`** (`--staggered`) to keep only encoder or decoder loaded at a time, cutting peak RAM by **`~350–450 MiB`** with zero accuracy loss for iOS background execution
-- **Native Cross-Chunk Diarization**: Built-in **`MossSuffixAnchorBridge`** appends short trailing speaker anchors (`1.8s` gap + `≤2.5s` clips) inside the same 2048-token window so MOSS links `[S01]` / `[S02]` across chunks with zero timestamp shift and no external voiceprint model required
-- **Live iPhone 18 Pro ANE Speed**: **Avg `RTF = 0.122` (~8.2× realtime)** across 278 real recordings (110 min audio), **`261–358 ms`** warm cache reload
-- **Speech**: 50+ languages in the upstream model, multi-speaker diarization (`[S01]`, `[S02]`, …), overlapping timestamps (crosstalk), and 5-second numeric time anchors (`12.5 tok/s`)
+</div>
 
 ---
 
-## How I use it in Echo
+## Why MOSS on iPhone
 
-In Echo, I can tap a line in the transcript to play that part of the recording. The library supplies the text, speaker IDs and timestamps. Echo adds the names, playback controls and summaries shown below. These screenshots use fictional data.
+Running end-to-end diarized speech recognition on mobile usually forces an awkward compromise: uploading private audio to cloud APIs, stitching together brittle multi-model pipelines (ASR + VAD + external clustering), or exporting naïve Core AI graphs that collapse under ANE FP16 arithmetic, stall during iOS background CPU/GPU throttling, and exceed background memory limits.
+
+**MOSS on iPhone** packages [`OpenMOSS-Team/MOSS-Transcribe-Diarize` (0.9B)](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) into a **single `903.2 MiB` offline Core AI bundle**, paired with a production Swift runtime (`MossCoreAI`), macOS CLI (`moss-cli`), and reproducible exporter engineered specifically for Apple Neural Engine execution.
+
+- **100%-ANE single-call fused decode** — Fuses in-graph pure-FP16 `causal_mask`, 28-layer `SafeFTZMaxAbsRMSNorm`, stateful KV cache, active-slot selection, 6-bit single-row `lm_head`, and two-stage pure-FP16 argmax (`1187 × 128`) into one `mps.fullyPlacedOnANE` + `mps.noGPUActivity` region returning a 4-byte token pair. Halves per-token ANE dispatches, removes 304 KB logits readback and CPU argmax, and avoids iOS background CPU/GPU throttling.
+- **Apple ANE FP16 FTZ stability (`SafeFTZMaxAbsRMSNorm`)** — Resolves ANE subnormal flush-to-zero underflow on MOSS's `<|im_start|>` attention sink (`|x| = 34,479.5`), eliminating the zero-output / repetitive-digit collapse observed with stock `MaxAbsRMSNorm` on physical iPhones.
+- **Staggered encoder/decoder loading (`--staggered`)** — `MossLoadOptions(staggeredComponents: true)` encodes all windows with only the 308 MiB audio encoder resident, releases it, and loads only the 435 MiB decoder. Cuts peak RAM by **`~350–450 MiB`** with zero accuracy loss for tight iOS background budgets (retaining full 6-bit diarization fidelity where 4-bit drops speaker switches).
+- **Native cross-chunk speaker continuity (`MossSuffixAnchorBridge`)** — Appends short trailing speaker reference clips (`1.8s` lead silence + `≤2.5s` anchors) inside MOSS's single `2048`-token window so `[S01]` / `[S02]` IDs stay linked across consecutive chunks with zero timestamp shift, zero anchor-text leakage, and no external voiceprint model required.
+- **Production Swift runtime & standalone frontend** — Zero-regex streaming state-machine parser, token-cycle & numeric-echo loop guards, quiet-boundary window splitting, overlapping-speech (crosstalk) preservation, and zero-copy `mmap` int8 embeddings (`< 3 MiB` RAM). The parser, 80-mel frontend, tokenizer, sanitizer, and suffix anchor bridge run standalone on **iOS 17+ / macOS 14+** with no `CoreAI` dependency.
+
+| | Cloud Diarized ASR | Naïve Core AI Export | **MOSS on iPhone** |
+| :--- | :--- | :--- | :--- |
+| **Privacy & Availability** | Audio uploaded; network dependent | Offline | **100% offline**, single `903.2 MiB` bundle |
+| **ANE Execution & Background Speed** | Remote server | Decoupled `extend` + `lm_head` + 304 KB logits readback + CPU argmax (throttled in iOS BG) | **Single-call 100%-ANE fused decode** returning 4-byte token pair (`8.2×` realtime on iPhone 18 Pro) |
+| **FP16 Hardware Stability** | N/A | Collapses on `<\|im_start\|>` (`1/34480 < 2⁻¹⁴` FTZ) | **`SafeFTZMaxAbsRMSNorm`** across full FP16 range (`\|x\| ≤ 65,504`) |
+| **Memory Budget (`2048` ctx)** | Remote | Encoder + decoder permanently co-resident | **Staggered mode (`--staggered`)** cuts peak RAM by `~350–450 MiB` at full 6-bit precision |
+| **Cross-Chunk Speaker IDs** | Whole-file job required | Window-local IDs swap every chunk | **Built-in `MossSuffixAnchorBridge`** links speakers natively with 0 timestamp shift |
+
+---
+
+## Benchmarks & Device Verification
+
+Evaluated on a physical **iPhone 18 Pro (`h19p`, iOS 27.3)** across a 24-hour continuous sweep of **278 real-world Apple Watch recordings (110 minutes of audio)**, plus offline `coreai-build` ANE placement verification.
+
+| Metric / Verification Item | Result |
+| :--- | :--- |
+| **End-to-End Live iPhone 18 Pro ANE Speed** | Avg **`RTF = 0.122` (~8.2× realtime)** · `p50 = 0.122` · `p90 = 0.192` · `p99 = 0.288` · `max = 0.309` |
+| **Stability (278 Real Recordings / 110 min)** | **0 errors / crashes / OOM**, **0 digit-echo or repetition collapses** |
+| **Warm ANE Cache Reload (`AIModelCache.default`)** | **`261–358 ms`** |
+| **Memory Footprint (Standard / Staggered)** | Standard: `~1.16 GiB` warm resident · `1,881 MiB` active median · `2,333 MiB` peak (`mmap` embeddings `< 3 MiB`) · Staggered (`--staggered`): **`~350–450 MiB` lower peak RAM** |
+| **`audio_encoder.aimodel` ANE vs CPU Parity** | `212–324 ms` per 30s chunk · **`cosine similarity = 0.9988`** |
+| **`audio_encoder.h19p.aimodelc` (`coreai-build`)** | **PASS** — `148` `UInt8` LUT `conv2d` ops (`310.6M` weights) |
+| **`decoder.h19p.aimodelc` (`coreai-build`)** | **PASS** — `591` `UInt6` LUT `conv2d` ops (`596.0M` weights), 3 fused 100%-ANE entrypoints (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`), `SafeFTZMaxAbsRMSNorm` |
+| **Swift 80-Mel & Tokenizer Parity** | `maxAbsErr = 0.000381` (within Float16 ULP) · **`482/482`** exact prompt token match vs HF `MossTranscribeDiarizeProcessor` |
+
+---
+
+## Reference Integration (Echo)
+
+`MossCoreAI` powers on-device transcription and speaker diarization inside Echo, supplying speaker-attributed segments and audio timestamps for synced waveform playback and grounded summaries (screenshots use synthetic demo data).
 
 <table>
   <tr>
-    <td align="center"><img src="docs/assets/echo-home.png" width="210" alt="Echo Rewind Dial and Daily Timeline"/><br/><sub><b>Rewind Dial & Timeline</b><br/>Apple Watch buffer & daily feed</sub></td>
-    <td align="center"><img src="docs/assets/echo-diarized-transcript.png" width="210" alt="Multi-Speaker Diarized Transcript"/><br/><sub><b>Diarized Transcript</b><br/>Per-speaker turns & exact timestamps</sub></td>
-    <td align="center"><img src="docs/assets/echo-synced-playback.png" width="210" alt="Synced Waveform Playback"/><br/><sub><b>Audio-Timed Playback</b><br/>Live waveform & synced line highlight</sub></td>
+    <td align="center"><img src="docs/assets/echo-home.png" width="210" alt="Echo Rewind Dial and Daily Timeline"/><br/><sub><b>Rewind Dial & Timeline</b><br/>Watch buffer & daily feed</sub></td>
+    <td align="center"><img src="docs/assets/echo-diarized-transcript.png" width="210" alt="Multi-Speaker Diarized Transcript"/><br/><sub><b>Diarized Transcript</b><br/>Speaker IDs & exact timestamps</sub></td>
+    <td align="center"><img src="docs/assets/echo-synced-playback.png" width="210" alt="Synced Waveform Playback"/><br/><sub><b>Audio-Timed Playback</b><br/>Live waveform & synced highlight</sub></td>
     <td align="center"><img src="docs/assets/echo-summary.png" width="210" alt="Key Moments and Grounded Summary"/><br/><sub><b>Key Moments & Summary</b><br/>Timestamped jump links & quotes</sub></td>
   </tr>
 </table>
@@ -41,25 +78,25 @@ In Echo, I can tap a line in the transcript to play that part of the recording. 
 
 ## Model Bundle Architecture
 
-Converted using Apple's pinned [`apple/coreai-models`](https://github.com/apple/coreai-models) (`f6657f71417cf52ed68e940e4a237beb56c20f09`) and `coreai-torch 0.4.3`:
+Exported from [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`, Apache-2.0) using pinned [`apple/coreai-models`](https://github.com/apple/coreai-models) (`f6657f71417cf52ed68e940e4a237beb56c20f09`) and `coreai-torch 0.4.3`. The 10 bundle files total **`903.2 MiB`** (`947,068,020` bytes) with **`2048`-token context** (~55–60s per window; exporter also supports `1024` / `4096`):
 
-1. **`audio_encoder.aimodel` (`308.2 MiB`, 8-bit Grouped KMeans Palettization)**:
-   - 24-layer Whisper-medium audio encoder (`d_model = 1024`, 16 heads) + 2-layer stride-2 Conv frontend + 4× temporal merge MLP adapter (`4096 -> 2048 -> 1024`), rewritten into ANE-native `BC1S` layout (`Conv2d` + `SafeMaxAbsLayerNorm` + `BidirectionalSDPA`).
-   - Fixed 30-second chunk input (`mel_features: [1, 80, 1, 3000]` FP16 → `audio_embeds: [1, 375, 1, 1024]` FP16).
-   - Standard **80-bin Whisper log-mel frontend** (`16 kHz`, `n_fft = 400`, `hop_length = 160`, Slaney mel scale, periodic Hann window, reflect padding; right-pad raw PCM to `480,000` samples *before* STFT & Whisper log10 normalization). Valid output tokens per chunk: `((num_samples - 1) // 1280) + 1`.
-2. **`decoder.aimodel` (`435.5 MiB`, 6-bit Grouped KMeans Palettization)**:
-   - 28-layer `Qwen3-0.6B` transformer backbone (`hidden = 1024`, GQA 16Q / 8KV, `ctx = 2048`) with FP16-FTZ-safe `SafeFTZMaxAbsRMSNorm`.
-   - **Fused single-call 100%-ANE decode (`extend_2048_8`, `extend_2048_16`, `extend_2048_64`)**: Fuses in-graph pure-FP16 `causal_mask`, 28-layer backbone + stateful `interleave=8` KV cache, active-slot selection, 6-bit single-row `lm_head` (`Conv2d 1024 -> 151936`), and exact pure-FP16 two-stage `amax + where + amin` argmax (`1187 × 128`) into one `mps.fullyPlacedOnANE` + `mps.noGPUActivity` ANE region returning a 4-byte `[best_block, best_inner]` FP16 pair (Swift runtime auto-detects and stays 100% backward-compatible with legacy decoupled `extend` + `lm_head` bundles).
-3. **`embed_tokens.safetensors` (`148.7 MiB`, per-row symmetric int8 + FP16 scale)**:
+1. **`audio_encoder.aimodel` (`308.2 MiB`, 8-bit Grouped KMeans Palettization)**
+   - 24-layer Whisper-medium encoder (`d_model = 1024`, 16 heads) + 2-layer stride-2 Conv frontend + 4× temporal merge MLP adapter (`4096 → 2048 → 1024`), rewritten in ANE-native `BC1S` layout (`Conv2d` + `SafeMaxAbsLayerNorm` + `BidirectionalSDPA`).
+   - Fixed 30s chunk input (`mel_features: [1, 80, 1, 3000]` FP16 → `audio_embeds: [1, 375, 1, 1024]` FP16).
+   - Standard **80-bin Whisper log-mel frontend** (`16 kHz`, `n_fft = 400`, `hop_length = 160`, Slaney mel scale, periodic Hann window, reflect padding; right-pad PCM to `480,000` samples *before* STFT & log10 normalization). Valid tokens per chunk: `((num_samples - 1) // 1280) + 1`.
+2. **`decoder.aimodel` (`435.5 MiB`, 6-bit Grouped KMeans Palettization)**
+   - 28-layer `Qwen3-0.6B` transformer backbone (`hidden = 1024`, GQA 16Q / 8KV, `ctx = 2048`) with `SafeFTZMaxAbsRMSNorm`.
+   - **Fused 100%-ANE entrypoints (`extend_2048_8`, `extend_2048_16`, `extend_2048_64`)**: in-graph pure-FP16 `causal_mask`, stateful `interleave=8` KV cache, active-slot selection, 6-bit single-row `lm_head` (`Conv2d 1024 → 151936`), and exact pure-FP16 two-stage `amax + where + amin` argmax (`1187 × 128`) returning a 4-byte `[best_block, best_inner]` FP16 pair. Swift runtime auto-detects and stays 100% backward-compatible with legacy decoupled `extend` + `lm_head` bundles.
+3. **`embed_tokens.safetensors` (`148.7 MiB`, per-row symmetric int8 + FP16 scale)**
    - Zero-copy `mmap` lookup on CPU (`< 3 MiB` resident RAM).
-4. **`tokenizer/` (`10.9 MiB`)**:
-   - Embedded Hugging Face `tokenizer.json` + `tokenizer_config.json` for 100% offline Byte-Level BPE tokenization (`<|audio_start|> = 151669`, `<|audio_end|> = 151670`, `<|audio_pad|> = 151671`).
+4. **`tokenizer/` (`10.9 MiB`)**
+   - Embedded Hugging Face `tokenizer.json` + `tokenizer_config.json` for offline Byte-Level BPE (`<|audio_start|> = 151669`, `<|audio_end|> = 151670`, `<|audio_pad|> = 151671`).
 
 ---
 
 ## Prompt & Output Format
 
-The [built-in instructions](Sources/MossCoreAI/MossTranscriptStreamParser.swift) are available in English and Chinese. Chinese is the default. Use `--en` for the English instruction. This only changes the prompt language. It does not select the spoken language or request a translation. MOSS inserts a numeric time marker every five seconds in the audio token sequence before the instruction.
+The upstream model supports 50+ languages, multi-speaker diarization (`[S01]`, `[S02]`, …), overlapping timestamps (crosstalk), and 5-second numeric time anchors (`12.5 tok/s`). Built-in instructions ([`MossTranscriptStreamParser.swift`](Sources/MossCoreAI/MossTranscriptStreamParser.swift)) are provided in Chinese (default) and English (`--en` / `MossTranscribeOptions(preferChinesePrompt: false)`). Switching the instruction language does not restrict spoken language or request translation.
 
 ### English prompt (`--en`)
 
@@ -73,30 +110,18 @@ Transcribe the audio. For each segment, start with the timestamp and speaker ID 
 请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。
 ```
 
-In Swift, pass `MossTranscribeOptions(preferChinesePrompt: false)` for English. On the command line, add `--raw` to see the decoder output.
+### Raw output format
 
-```bash
-swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b --en --raw dialogue.wav
-```
-
-### Raw output
-
-Each turn follows the pattern `[start][speaker]text[end]`. This is the actual output for a conversation between two synthetic English voices on a Mac.
+Each turn follows `[start][speaker]text[end]` (seconds, overlapping timestamps preserved). Speaker labels are local to a single window unless linked via `MossSuffixAnchorBridge` or external voiceprint clustering:
 
 ```text
 [0.06][S01] Where should we meet on Saturday morning?[1.92][2.62][S02] Meet me at the lighthouse at six thirty. I will bring the camera.[6.36]
 ```
 
-Timestamps are in seconds and can overlap. Speaker labels such as `S01` and `S02` are anonymous and local to one window. In long recordings, the same person may get a new ID in the next window.
-
 <details>
-<summary>What happens with Chinese audio and the English prompt?</summary>
+<summary>Cross-language prompt note (Chinese audio with <code>--en</code>)</summary>
 
-On a synthetic Mandarin clip, both prompts produced the same Chinese transcript. The first turn was correct, but the model misheard parts of the second, including `灯塔` (lighthouse) as `东塔`. Check names and places against the audio.
-
-```text
-[0.00][S01]周六的拍摄，在哪里集合？[2.52][3.17][S02]早上六点半，在东塔下见，我会在赏象街。[7.11]
-```
+On a synthetic Mandarin clip, both Chinese and English prompts emitted Chinese transcripts (`[0.00][S01]周六的拍摄，在哪里集合？[2.52][3.17][S02]早上六点半，在东塔下见，我会在赏象街。[7.11]`). Proper nouns and domain terms may still require downstream correction.
 
 </details>
 
@@ -104,9 +129,9 @@ On a synthetic Mandarin clip, both prompts produced the same Chinese transcript.
 
 ## Quick Start
 
-### 1. Get the code and model
+### 1. Download verified weights
 
-Inference requires Xcode with the Core AI SDK and either an iPhone running iOS 27+ or an Apple silicon Mac running macOS 27+. The downloader uses Python 3 and curl. To try the parser and audio frontend without weights, clone the repo and run `swift test`.
+Inference requires Xcode with the Core AI SDK and either an iPhone running **iOS 27+** or an Apple silicon Mac running **macOS 27+**. Without weights, clone and run `swift test` to exercise the parser, 80-mel frontend, tokenizer, sanitizer, and suffix anchor bridge directly on **macOS 14+ / iOS 17+**.
 
 ```bash
 git clone https://github.com/elloray/moss-on-iphone.git
@@ -114,64 +139,64 @@ cd moss-on-iphone
 ./scripts/download_model.sh
 ```
 
-The script downloads the [fused decoder bundle on Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/56236d410689ee5c99243761c491810ddee2f0e9/v1/moss-transcribe-diarize-0.9b) and checks the SHA-256 of the manifest and each file. To use the China mirror, prefix the command with `HF_ENDPOINT=https://hf-mirror.com`.
+Downloads the pinned [fused decoder bundle on Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/56236d410689ee5c99243761c491810ddee2f0e9/v1/moss-transcribe-diarize-0.9b) and verifies SHA-256 checksums for both the manifest and every file (`HF_ENDPOINT=https://hf-mirror.com` is supported for China mirrors). To upgrade an existing bundle in place, update `MossCoreAI` first and run `./scripts/download_model.sh /path/to/existing/bundle` — only missing or changed files are fetched.
 
-To upgrade an existing bundle in place, update the Swift runtime first, then run `./scripts/download_model.sh /path/to/existing/bundle`. The script downloads only missing or changed files. When the CLI loads the fused decoder, its `[ready]` line shows `fused=true`. Pass `--staggered` (or `MossLoadOptions(staggeredComponents: true)` in Swift) for low-memory / iOS background execution — it encodes all windows with only the audio encoder resident, releases the encoder (`308 MiB`), and then loads only the decoder (`~350–450 MiB` lower peak RAM, zero accuracy loss).
+### 2. Run on macOS CLI (`moss-cli`)
 
-### 2. Transcribe a recording on Mac
-
-Replace `dialogue.wav` with a local audio file. The first run can take several minutes while Core AI compiles and caches the model.
+The first run compiles and caches the ANE bytecode (~2–3 minutes); subsequent runs hit `AIModelCache.default` in `261–358 ms`. The `[ready]` line confirms `fused=true` and `staggered=true|false`:
 
 ```bash
+# Standard mode (dual resident)
 swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b dialogue.wav
+
+# Low-memory staggered mode (~350–450 MiB lower peak RAM, zero accuracy loss)
+swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b --staggered --en --raw dialogue.wav
 ```
 
-The formatted output for the same two synthetic speakers looks like this.
+Formatted output:
 
 ```text
 [000.06-001.92][S01] Where should we meet on Saturday morning?
 [002.62-006.36][S02] Meet me at the lighthouse at six thirty. I will bring the camera.
 ```
 
-### 3. Integrate into an Existing iOS 27+ / macOS 27+ Project
+### 3. Integrate `MossCoreAI` into iOS 27+ / macOS 27+
 
-#### Option A — Xcode (Swift Package Manager)
-1. In Xcode, select **File → Add Package Dependencies…** and paste `https://github.com/elloray/moss-on-iphone.git`.
-2. Add the **`MossCoreAI`** library product to your iOS App target (set target Deployment Target to **iOS 27.0+** for ANE inference, or keep a lower minimum with `#if canImport(CoreAI)` + `@available(iOS 27.0, *)`).
-3. Make sure your release/test configuration compiles Swift with **`-O`** (`SWIFT_OPTIMIZATION_LEVEL = -O`).
+<details>
+<summary>Swift Package Manager / XcodeGen / Package.swift setup</summary>
 
-#### Option B — `XcodeGen` (`project.yml`)
-```yaml
-packages:
-  MossCoreAI:
-    url: https://github.com/elloray/moss-on-iphone.git
-    from: "1.0.0"
-    # Or during local development:
-    # path: ../moss-on-iphone
+- **Xcode**: **File → Add Package Dependencies…** → `https://github.com/elloray/moss-on-iphone.git` → add product `MossCoreAI` (compile Release/benchmarks with `-O`).
+- **XcodeGen (`project.yml`)**:
+  ```yaml
+  packages:
+    MossCoreAI:
+      url: https://github.com/elloray/moss-on-iphone.git
+      from: "1.0.0"
+  targets:
+    YourApp:
+      dependencies:
+        - package: MossCoreAI
+          product: MossCoreAI
+  ```
+- **`Package.swift`**:
+  ```swift
+  dependencies: [
+      .package(url: "https://github.com/elloray/moss-on-iphone.git", from: "1.0.0")
+  ],
+  targets: [
+      .target(name: "YourTarget", dependencies: [
+          .product(name: "MossCoreAI", package: "moss-on-iphone")
+      ])
+  ]
+  ```
 
-targets:
-  YourApp:
-    dependencies:
-      - package: MossCoreAI
-        product: MossCoreAI
-```
-
-#### Option C — `Package.swift`
-```swift
-dependencies: [
-    .package(url: "https://github.com/elloray/moss-on-iphone.git", from: "1.0.0")
-],
-targets: [
-    .target(name: "YourTarget", dependencies: [
-        .product(name: "MossCoreAI", package: "moss-on-iphone")
-    ])
-]
-```
+</details>
 
 #### Recommended iOS Production Integration Pattern
-1. Reuse an existing verified model directory where possible. Apps with a shared App Group can share the same weights. For a single app, download the model on demand into `URL.applicationSupportDirectory` and exclude it from backups.
-2. Keep one `MossCoreAIEngine` instance for sequential transcription. In iOS background tasks, pass `MossLoadOptions(allowCompile: false, staggeredComponents: true)` to avoid uncached compiles and drop peak RAM by `~350–450 MiB`, then release the engine when idle.
-3. For multi-chunk conversations, pass short (`1.5–2.5s`) non-overlapping clips of earlier speakers via `MossTranscribeOptions(speakerAnchors:reservedSpeakerIDs:)` so MOSS maintains consistent `[S01]` / `[S02]` IDs across chunks automatically.
+
+1. Store verified weights under `URL.applicationSupportDirectory` (excluded from iCloud backups) or a shared App Group directory.
+2. Reuse one `MossCoreAIEngine` instance for sequential transcription. In background tasks, pass `MossLoadOptions(allowCompile: false, staggeredComponents: true)` to skip cold compiles and cut peak RAM by `~350–450 MiB`, then release the engine when idle.
+3. For multi-chunk conversations, pass short (`1.4–2.5s`) non-overlapping clips of earlier speakers via `MossTranscribeOptions(speakerAnchors:reservedSpeakerIDs:)` so MOSS keeps `[S01]` / `[S02]` consistent natively across chunks.
 
 ```swift
 import Foundation
@@ -214,9 +239,9 @@ final class SpeechService {
 #endif
 ```
 
-### 4. Use the Streaming Parser, Suffix Anchor Bridge & Guardrails Standalone (iOS 17+ / macOS 14+)
+### 4. Standalone Parser, Suffix Anchor Bridge & Guardrails (iOS 17+ / macOS 14+)
 
-`MossTranscriptStreamParser`, `MossTranscriptAdapter`, `MossSuffixAnchorBridge`, `MossWhisperMel`, `MossTokenizer`, and `MossTextSanitizer` have **no `CoreAI` dependency** and work on iOS 17+ / macOS 14+:
+`MossTranscriptStreamParser`, `MossTranscriptAdapter`, `MossSuffixAnchorBridge`, `MossWhisperMel`, `MossTokenizer`, and `MossTextSanitizer` have **no `CoreAI` dependency**:
 
 ```swift
 import MossCoreAI
@@ -237,23 +262,10 @@ let tail = parser.finish(fallbackEndTime: audioDuration)
 
 ---
 
-## Quantization & Live iPhone ANE Verification Summary
-
-| Verification Item | Result |
-|---|---|
-| Live iPhone 18 Pro (`h19p`, iOS 27.3) ANE 24h Sweep | **278 real Watch recordings (110 min audio)**, **0 errors / crashes / OOM**, **0 digit/loop collapses**, active avg **`RTF 0.122`** (**8.2× realtime**, `p50 = 0.122`, `p90 = 0.192`, `p99 = 0.288`, `max = 0.309`) |
-| Warm ANE Cache Reload (`AIModelCache.default`) | **`261–358 ms`**, warm resident `~1.16 GiB`, active median `1,881 MiB` (peak `2,333 MiB`) |
-| `audio_encoder.aimodel` on iPhone 18 Pro ANE vs CPU | `212–324 ms` / 30s chunk, **`cosine similarity = 0.9988`** |
-| `audio_encoder.h19p.aimodelc` (`coreai-build`, iOS 27.3 ANE) | **PASS** — `148` `UInt8` LUT `conv2d` ops (`310.6M` weights) |
-| `decoder.h19p.aimodelc` (`coreai-build`, iOS 27.3 ANE) | **PASS** — `591` `UInt6` LUT `conv2d` ops (`596.0M` weights), 3 fused 100%-ANE entrypoints (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`), `SafeFTZMaxAbsRMSNorm` |
-| Swift 80-mel frontend & tokenizer parity | `maxAbsErr = 0.000381` (within Float16 ULP), `482/482` exact prompt token match vs HF `MossTranscribeDiarizeProcessor` |
-
----
-
-## Usage Notes & Key Engineering Findings
+## Engineering Notes
 
 <details>
-<summary><strong>1. Critical Engineering Finding: Apple ANE FP16 FTZ Collapse & <code>SafeFTZMaxAbsRMSNorm</code></strong></summary>
+<summary><strong>1. Apple ANE FP16 FTZ Collapse &amp; <code>SafeFTZMaxAbsRMSNorm</code></strong></summary>
 
 When converting `MOSS-Transcribe-Diarize` using stock `MaxAbsRMSNorm(floor="add")` from `apple/coreai-models`, the model passes PyTorch & CPU checks cleanly but **collapses into zeros or repetitive numeric strings (`"232223223"`, `"123456789312"`) on physical iPhone ANE**.
 
@@ -272,50 +284,27 @@ x_scaled = x / m                                     # 1/m >= 2.44e-4 (>= 4x abo
 # |x_scaled| <= 16 -> x_scaled^2 <= 256 (each square fits in FP16)
 ```
 
-This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic range (`|x| ≤ 65,504`) while keeping `(x/m)² ≤ 256`, avoiding the observed reciprocal underflow on iPhone.
+This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic range (`|x| ≤ 65,504`) while keeping `(x/m)² ≤ 256`.
 
 </details>
 
 <details>
-<summary><strong>2. Prompt & Hotword Advisory: Keep the Canonical Instruction Unmodified</strong></summary>
+<summary><strong>2. 100%-ANE Fused Decode, Staggered Loading &amp; Why 6-bit Beats 4-bit</strong></summary>
 
-- The [upstream model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) supports hotwords. This port uses the built-in prompts for the quantized decoder.
-- Appending custom hotword lists (e.g. `热词提示：...`) to the user prompt can cause the 0.9B decoder to hallucinate fabricated sentences/stories around those hotwords on low-SNR or background-noise clips.
-- **Recommendation**: Always pass the canonical prompt unmodified (`MossCoreAIEngine` does this by default) and apply user glossaries/terminology corrections in downstream post-processing or an LLM recap stage instead.
-
-</details>
-
-<details>
-<summary><strong>3. Deployment, Performance & Runtime Safeguards</strong></summary>
-
-- **Build with `-O` (`Release`)** for benchmarks and deployment. The fused decoder runs argmax on the ANE. Legacy bundles still use a CPU loop over 151,936 logits, which runs much slower in Debug builds.
-- **First-Run Cold ANE Specialization**: On the very first load on a device, Core AI compiles `.aimodel` into hardware-specific ANE bytecode (~2–3 minutes total; decoder is specialized first before loading the encoder to minimize peak RAM on 8 GB iPhones) and persists it in `AIModelCache.default`. Subsequent reloads take `261–358 ms`. For short background tasks, pass `MossLoadOptions(allowCompile: false)` so uncached compiles never exhaust background time.
-- **Built-in Decode Guardrails**:
-  - Duration-scaled token budget (`min(1024, max(128, ceil(seconds * 28)))`) prevents runaway decoding on short noise clips.
-  - `MossTextSanitizer.degenerateCycleTrimCount` detects repeating token cycles of period `1...24`.
-  - `MossTranscriptAdapter.StreamingLoopGuard` stops repeated utterances (`≥ 4`), pure numeric anchor echoes (`≥ 3`), and dense empty-tag timestamp loops (`≥ 4` with `gap ≤ 1.0s`), while tolerating up to 7 sparse non-contiguous empty segments (e.g. occasional coughs) so later speech is not truncated.
-  - `MossTranscriptAdapter.sanitizeSegments` strips Chinese/English acoustic event markers (`[笑声]`, `[Laughter]`, `[clear throat]`, `[coughs]`, `(cough)`), punctuation-only fragments, embedded numeric anchor echoes (`"2530"`), and rare standalone LLM refusal strings.
-- **Long Audio (`> 60.5s`) Cross-Window Speaker IDs**: Windows are split at quiet boundaries (`56s–60.5s` for `ctx = 2048`) with disjoint per-window speaker labels (`S01/S02` in Window 1, `S03/S04` in Window 2) so unrelated speakers never blindly merge. Use `MossSuffixAnchorBridge` (below) to link speakers natively across chunks, or `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)` to feed clean single-speaker audio spans into an external voiceprint model (e.g. CAM++).
-
-</details>
-
-<details>
-<summary><strong>4. 100%-ANE Fused Decode, Staggered Loading &amp; Why 6-bit Beats 4-bit</strong></summary>
-
-- **Why 100%-ANE Fused Decode Matters on iOS**: Legacy Core AI LLM exports run `extend` on ANE, copy hidden states back, run a separate `lm_head` call, read back `304 KB` of FP16 logits (`151,936` vocab), and scan argmax on CPU. During iOS background wakes or thermal throttling, CPU-side argmax and mask fills become a bottleneck. Fusing in-graph pure-FP16 `causal_mask`, active-slot selection, 6-bit single-row `lm_head`, and two-stage pure-FP16 `amax + where + amin` argmax (`1187 × 128`) into each `extend_2048_{8,16,64}` entrypoint keeps 100% of every decode step inside one ANE region (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`) returning just 4 bytes (`[best_block, best_inner]`) with bit-exact 28-layer parity.
+- **Why 100%-ANE Fused Decode Matters on iOS**: Decoupled Core AI LLM exports run `extend` on ANE, copy hidden states back, run a separate `lm_head` call, read back `304 KB` of FP16 logits (`151,936` vocab), and scan argmax on CPU. Under iOS background wakes or thermal throttling, CPU-side argmax and mask fills bottleneck decode. Fusing in-graph pure-FP16 `causal_mask`, active-slot selection, 6-bit single-row `lm_head`, and two-stage pure-FP16 `amax + where + amin` argmax (`1187 × 128`) into each `extend_2048_{8,16,64}` entrypoint keeps 100% of every decode step inside one ANE region (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`) returning just 4 bytes (`[best_block, best_inner]`) with bit-exact 28-layer parity.
 - **Why Staggered Loading (`--staggered`) Beats 4-bit Quantization for Tight Background RAM**:
   - In controlled Mac A/B tests, 4-bit KMeans palettization shrank `decoder.aimodel` from `435.5 MiB` to `326.5 MiB` (`100%-ANE PASS`), but **dropped speaker switch `[S02]`** on English multi-speaker dialogue and misheard proper nouns (`Emil` → `Amiel`).
-  - Instead of sacrificing diarization accuracy, `MossLoadOptions(staggeredComponents: true)` exploits MOSS's strictly two-phase pipeline: encode all audio windows with only `audio_encoder.aimodel` (`308.2 MiB`) resident, immediately release it, and then load only `decoder.aimodel` (`435.5 MiB`). Peak RAM drops by **`~350–450 MiB`** while preserving full 6-bit accuracy.
+  - `MossLoadOptions(staggeredComponents: true)` exploits MOSS's strictly two-phase pipeline instead: encode all audio windows with only `audio_encoder.aimodel` (`308.2 MiB`) resident, immediately release it, then load only `decoder.aimodel` (`435.5 MiB`). Peak RAM drops by **`~350–450 MiB`** while preserving full 6-bit accuracy.
 
 </details>
 
 <details>
-<summary><strong>5. Native Cross-Chunk Diarization: Suffix Audio Anchor Bridge (<code>MossSuffixAnchorBridge</code>)</strong></summary>
+<summary><strong>3. Native Cross-Chunk Diarization: Suffix Audio Anchor Bridge (<code>MossSuffixAnchorBridge</code>)</strong></summary>
 
 Because MOSS speaker labels (`[S01]`, `[S02]`, …) are local to each window, consecutive 30–45s chunks often swap speaker IDs when the second speaker opens the next chunk.
 
 **How it works (`MossSuffixAnchorBridge`)**
-1. Take up to 3 clean, non-overlapping `1.4–2.5s` snippets of canonical speakers from prior chunks (extractable via `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)`).
+1. Extract up to 3 clean, non-overlapping `1.4–2.5s` snippets of canonical speakers from prior chunks (`MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)`).
 2. Append them **after** the new audio inside MOSS's single `2048`-token window (`≤ 58.0s` total) with a **`1.8s` lead silence** and **`1.0s` inter-anchor silence**:
    ```text
    [ new_audio (0 .. D) ] + [ 1.8s silence ] + [ Anchor S01 (≤2.5s) ] + [ 1.0s silence ] + [ Anchor S02 (≤2.5s) ]
@@ -325,7 +314,29 @@ Because MOSS speaker labels (`[S01]`, `[S02]`, …) are local to each window, co
 
 **Why Suffix beats Prefix**
 - Prefix anchors with short gaps (`0.7s`) can merge into the start of `new_audio` when both belong to the same speaker, risking text loss or anchor-text leakage.
-- Trailing suffix anchors with a `1.8s` lead gap keep `new_audio` timestamps (`0 .. D`) **100% unshifted** and cleanly separate even worst-case same-speaker boundaries. Built-in guards automatically trigger a clean unanchored retry if any segment straddles the boundary or drops timestamps, and refuse to lock ambiguous labels if MOSS collapses two distinct anchors into one speaker.
+- Trailing suffix anchors with a `1.8s` lead gap keep `new_audio` timestamps (`0 .. D`) **100% unshifted** and cleanly separate even worst-case same-speaker boundaries. Built-in guards automatically fall back to an unanchored retry if any segment straddles the boundary or omits timestamps, prevent anchor text from leaking on silent input, and refuse to lock ambiguous labels if MOSS collapses two distinct anchors into one speaker.
+
+</details>
+
+<details>
+<summary><strong>4. Prompt &amp; Hotword Advisory: Keep the Canonical Instruction Unmodified</strong></summary>
+
+- Although the upstream model accepts prompt hotwords, appending custom hotword lists (e.g. `热词提示：...`) to the quantized 0.9B decoder can trigger fabricated sentences around those hotwords on low-SNR or background-noise clips.
+- Keep the canonical instruction unmodified (`MossCoreAIEngine` default) and apply domain glossaries / proper-noun corrections in downstream post-processing or summarization.
+
+</details>
+
+<details>
+<summary><strong>5. Runtime Safeguards &amp; Long-Audio Windowing</strong></summary>
+
+- **Build with `-O` (`Release`)** for benchmarks and deployment (especially when evaluating legacy non-fused bundles that run CPU argmax over 151,936 logits).
+- **First-Run Cold Specialization**: Core AI specializes `.aimodel` into hardware ANE bytecode once (~2–3 min; decoder is specialized before loading the encoder to minimize peak RAM on 8 GB devices) and persists it in `AIModelCache.default`. Subsequent reloads take `261–358 ms`.
+- **Decode Guardrails**:
+  - Duration-scaled token budget (`min(1152, max(128, ceil(seconds * 28)))` for `ctx = 2048`) caps runaway decoding on short noise clips.
+  - `MossTextSanitizer.degenerateCycleTrimCount` catches repeating token cycles of period `1...24`.
+  - `MossTranscriptAdapter.StreamingLoopGuard` stops repeated utterances (`≥ 4`), pure numeric anchor echoes (`≥ 3`), and dense empty-tag loops (`≥ 4` with `gap ≤ 1.0s`), while tolerating up to 7 sparse non-contiguous empty segments (e.g. coughs).
+  - `MossTranscriptAdapter.sanitizeSegments` removes acoustic tags (`[笑声]`, `[Laughter]`, `[coughs]`, `(cough)`), punctuation-only fragments, embedded numeric echoes (`"2530"`), and rare refusal templates.
+- **Long Audio (`> 60.5s`)**: Split at quiet boundaries (`56s–60.5s` for `ctx = 2048`) with disjoint per-window speaker labels (`S01/S02` in Window 1, `S03/S04` in Window 2) so unrelated speakers never blindly merge; consolidate across windows via `MossSuffixAnchorBridge` or external voiceprint clustering (e.g. CAM++ using `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)`).
 
 </details>
 
@@ -333,7 +344,7 @@ Because MOSS speaker labels (`[S01]`, `[S02]`, …) are local to each window, co
 
 ## Reproducing Weights from Scratch & Running Tests
 
-Requires an Apple silicon Mac with the `hf` CLI, `uv` (or a prepared Python environment in the Apple checkout), `coreai-torch 0.4.3`, and the pinned [`apple/coreai-models`](https://github.com/apple/coreai-models) commit `f6657f71417cf52ed68e940e4a237beb56c20f09`:
+Requires an Apple silicon Mac with the `hf` CLI, `uv` (or a prepared Python environment), `coreai-torch 0.4.3`, and pinned [`apple/coreai-models`](https://github.com/apple/coreai-models) commit `f6657f71417cf52ed68e940e4a237beb56c20f09`:
 
 ```bash
 # 1. Download upstream OpenMOSS-Team/MOSS-Transcribe-Diarize snapshot
@@ -341,19 +352,14 @@ hf download OpenMOSS-Team/MOSS-Transcribe-Diarize \
   --revision e6d68cdfcddbdad1a7e8454f0cb859cad76e2502 \
   --local-dir ./build/deps/moss-transcribe-diarize-hf
 
-# 2. Export 8-bit encoder + 6-bit SafeFTZ decoder + int8 mmap embeddings + tokenizer
+# 2. Export 8-bit encoder + 6-bit SafeFTZ fused decoder + int8 mmap embeddings + tokenizer
 ./scripts/export_coreai_moss_asr.sh ./build/models/moss-transcribe-diarize-0.9b
-```
 
-Set `MOSS_HF_DIR` and `COREAI_MODELS_DIR` to reuse an existing snapshot and pinned Apple checkout.
-
-Useful exporter flags (`scripts/export_coreai_moss_asr.py`): `--context 1024|2048|4096`, `--encoder-bits 8`, `--backbone-bits 6`, `--lm-head-bits 6`, `--encoder-only`, `--decoder-only`.
-
-Run the Swift unit test suite:
-
-```bash
+# 3. Run Swift unit tests (12 tests; no model weights required)
 swift test
 ```
+
+Set `MOSS_HF_DIR` and `COREAI_MODELS_DIR` to reuse an existing snapshot and Apple checkout. Supported exporter flags (`scripts/export_coreai_moss_asr.py`): `--context 1024|2048|4096`, `--encoder-bits 8`, `--backbone-bits 6`, `--lm-head-bits 6`, `--encoder-only`, `--decoder-only`.
 
 ---
 
@@ -363,22 +369,22 @@ swift test
 ├── Package.swift
 ├── Sources/
 │   ├── MossCoreAI/
-│   │   ├── MossCoreAIEngine.swift           # Native Apple Core AI ANE actor + AVFoundation loader
-│   │   ├── MossWhisperMel.swift             # Accelerate 80-mel frontend + 30s chunk packer + splitter
+│   │   ├── MossCoreAIEngine.swift           # Native Apple Core AI ANE actor (fused + staggered + anchor bridge)
+│   │   ├── MossWhisperMel.swift             # Accelerate 80-mel frontend + 30s chunk packer + quiet splitter
 │   │   ├── MossTokenizer.swift              # Offline Byte-Level BPE tokenizer + 5s time-anchor prompts
 │   │   ├── MossMappedEmbeddings.swift       # Zero-copy mmap symmetric int8 + FP16 embedding reader
-│   │   ├── MossTranscriptStreamParser.swift # Zero-regex streaming parser, adapter & StreamingLoopGuard
+│   │   ├── MossTranscriptStreamParser.swift # Zero-regex streaming parser, adapter, loop guard & MossSuffixAnchorBridge
 │   │   ├── MossTextSanitizer.swift          # Acoustic tag, cycle, numeric anchor & refusal hygiene
 │   │   └── MossError.swift
 │   └── moss-cli/
 │       └── main.swift                       # macOS 27+ command-line transcription & diarization tool
 ├── Tests/MossCoreAITests/
-│   └── MossCoreAITests.swift
-├── docs/assets/                             # Product demo screenshots (synthetic demo data)
+│   └── MossCoreAITests.swift                # Unit tests for mel, tokenizer, parser, mmap & suffix anchor bridge
+├── docs/assets/                             # Reference integration screenshots (synthetic demo data)
 ├── scripts/
-│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI exporter (SafeFTZMaxAbsRMSNorm)
+│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI exporter (SafeFTZMaxAbsRMSNorm + fused ANE decode)
 │   ├── export_coreai_moss_asr.sh            # End-to-end export wrapper
-│   └── download_model.sh                    # Verified Hugging Face bundle downloader
+│   └── download_model.sh                    # SHA-256 verified Hugging Face bundle downloader & in-place upgrader
 ├── LICENSE                                  # Apache-2.0
 └── NOTICE
 ```
