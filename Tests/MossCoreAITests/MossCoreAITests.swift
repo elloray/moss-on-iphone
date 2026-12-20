@@ -226,4 +226,84 @@ final class MossCoreAITests: XCTestCase {
             XCTAssertEqual(row[h], expected)
         }
     }
+
+    // MARK: - 6. Suffix Audio Anchor Bridge (Cross-Chunk Native Diarization)
+
+    func testSuffixAnchorBridgeReversesAndPreservesTimestamps() {
+        let sr = MossSuffixAnchorBridge.sampleRate
+        let newAudio = (0..<(10 * sr)).map { i in Float(sin(Double(i) * 0.05)) * 0.08 }
+        let anc1 = (0..<(25 * sr / 10)).map { i in Float(sin(Double(i) * 0.09)) * 0.02 }
+        let anc2 = (0..<(25 * sr / 10)).map { i in Float(sin(Double(i) * 0.13)) * 0.09 }
+
+        let bridge = MossSuffixAnchorBridge.prepare(
+            newAudioPCM: newAudio,
+            anchors: [
+                MossSpeakerAnchor(canonicalSpeakerID: 1, pcm16k: anc1),
+                MossSpeakerAnchor(canonicalSpeakerID: 2, pcm16k: anc2),
+            ]
+        )
+        XCTAssertNotNil(bridge)
+        guard let bridge else { return }
+        XCTAssertEqual(bridge.contentDuration, 10.0, accuracy: 0.01)
+        XCTAssertEqual(bridge.anchors.count, 2)
+        XCTAssertEqual(bridge.anchors[0].startSeconds, 11.8, accuracy: 0.02)
+        XCTAssertEqual(bridge.anchors[1].startSeconds, 15.3, accuracy: 0.02)
+
+        // Worst-case same-speaker boundary: new_audio ends with S02 and Anchor 1 is also S02.
+        let decoded: [MossTranscriptSegment] = [
+            .init(start: 0.0, end: 5.5, speaker: "S01", text: "Speaker two opens."),
+            .init(start: 6.0, end: 9.9, speaker: "S02", text: "Speaker one replies."),
+            .init(start: 11.85, end: 14.25, speaker: "S02", text: "Anchor one."),
+            .init(start: 15.35, end: 17.75, speaker: "S01", text: "Anchor two."),
+        ]
+        let resolved = MossSuffixAnchorBridge.resolve(segments: decoded, bridge: bridge, reservedSpeakerIDs: [1, 2])
+        XCTAssertTrue(resolved.didApplyBridge)
+        XCTAssertFalse(resolved.straddledAnchorBoundary)
+        XCTAssertEqual(resolved.anchorMappedSpeakerIDs, [1, 2])
+        XCTAssertEqual(resolved.contentSegments.count, 2)
+        XCTAssertEqual(resolved.contentSegments[0].speaker, "S02")
+        XCTAssertEqual(resolved.contentSegments[1].speaker, "S01")
+        XCTAssertEqual(resolved.contentSegments[0].start, 0.0, accuracy: 0.01)
+        XCTAssertEqual(resolved.contentSegments[1].end, 9.9, accuracy: 0.01)
+
+        // New brand-new speaker stays distinct above reservedSpeakerIDs.
+        let newSpk: [MossTranscriptSegment] = [
+            .init(start: 0.2, end: 8.5, speaker: "S01", text: "Newcomer."),
+            .init(start: 11.85, end: 14.20, speaker: "S02", text: "Anchor one."),
+            .init(start: 15.35, end: 17.70, speaker: "S03", text: "Anchor two."),
+        ]
+        let resolvedNew = MossSuffixAnchorBridge.resolve(segments: newSpk, bridge: bridge, reservedSpeakerIDs: [1, 2, 3])
+        XCTAssertTrue(resolvedNew.didApplyBridge)
+        XCTAssertTrue(resolvedNew.anchorMappedSpeakerIDs.isEmpty)
+        XCTAssertEqual(resolvedNew.contentSegments.first?.speaker, "S04")
+
+        // Silent content never leaks anchor transcripts.
+        let silentOnly: [MossTranscriptSegment] = [
+            .init(start: 11.85, end: 14.20, speaker: "S01", text: "Anchor one."),
+        ]
+        let resolvedSilent = MossSuffixAnchorBridge.resolve(segments: silentOnly, bridge: bridge)
+        XCTAssertTrue(resolvedSilent.contentSegments.isEmpty)
+
+        // Straddled boundary flags retry; collapsed anchors refuse to lock; 56s clips skip bridge.
+        let straddled = MossSuffixAnchorBridge.resolve(
+            segments: [.init(start: 7.5, end: 13.8, speaker: "S01", text: "Straddled.")],
+            bridge: bridge
+        )
+        XCTAssertTrue(straddled.straddledAnchorBoundary)
+        XCTAssertFalse(straddled.didApplyBridge)
+
+        let collapsed = MossSuffixAnchorBridge.resolve(
+            segments: [
+                .init(start: 0.5, end: 8.0, speaker: "S01", text: "Body."),
+                .init(start: 11.85, end: 14.25, speaker: "S01", text: "A1."),
+                .init(start: 15.35, end: 17.75, speaker: "S01", text: "A2."),
+            ],
+            bridge: bridge
+        )
+        XCTAssertFalse(collapsed.didApplyBridge)
+        XCTAssertTrue(collapsed.anchorMappedSpeakerIDs.isEmpty)
+
+        let tooLong = [Float](repeating: 0.05, count: 56 * sr)
+        XCTAssertNil(MossSuffixAnchorBridge.prepare(newAudioPCM: tooLong, anchors: [MossSpeakerAnchor(canonicalSpeakerID: 1, pcm16k: anc1)]))
+    }
 }

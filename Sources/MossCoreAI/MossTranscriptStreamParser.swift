@@ -955,3 +955,340 @@ public enum MossTranscriptAdapter {
         return out
     }
 }
+
+/// Clean single-speaker PCM snippet (16 kHz mono Float32) from an earlier chunk of the same conversation,
+/// appended as a trailing suffix anchor so MOSS-Transcribe-Diarize links cross-chunk speaker IDs natively.
+public struct MossSpeakerAnchor: Sendable, Equatable {
+    public let canonicalSpeakerID: Int
+    public let pcm16k: [Float]
+
+    public init(canonicalSpeakerID: Int, pcm16k: [Float]) {
+        self.canonicalSpeakerID = canonicalSpeakerID
+        self.pcm16k = pcm16k
+    }
+}
+
+/// Pure, deterministic helper for MOSS-Transcribe-Diarize Suffix Audio Anchor Bridging:
+/// appends `[1.8s silence] + [Anchor 1 (<=2.5s)] + [1.0s silence] + [Anchor 2 (<=2.5s)] ...`
+/// after new audio inside MOSS's single 2048-token window so content timestamps stay unshifted,
+/// resolves a 1-to-1 `localSpeaker -> canonicalSpeaker` mapping via exact max-overlap bipartite matching,
+/// strips all anchor segments, and flags straddling/collapsed edge cases cleanly.
+public enum MossSuffixAnchorBridge {
+    public static let sampleRate = 16_000
+    public static let leadSilenceSeconds: Double = 1.80
+    public static let interAnchorSilenceSeconds: Double = 1.00
+    public static let maxCombinedSeconds: Double = 58.0
+    public static let maxAnchors: Int = 3
+    public static let minAnchorSeconds: Double = 1.20
+    public static let idealAnchorSeconds: Double = 2.50
+    public static let compactAnchorSeconds: Double = 2.20
+    public static let minOverlapSeconds: Double = 0.35
+    public static let minAnchorDominanceRatio: Double = 0.55
+
+    public struct PlacedAnchor: Sendable, Equatable {
+        public let canonicalSpeakerID: Int
+        public let startSeconds: Double
+        public let endSeconds: Double
+
+        public var duration: Double { max(0, endSeconds - startSeconds) }
+
+        public init(canonicalSpeakerID: Int, startSeconds: Double, endSeconds: Double) {
+            self.canonicalSpeakerID = canonicalSpeakerID
+            self.startSeconds = startSeconds
+            self.endSeconds = endSeconds
+        }
+    }
+
+    public struct PreparedBridge: Sendable {
+        public let combinedPCM: [Float]
+        public let contentDuration: Double
+        public let anchors: [PlacedAnchor]
+    }
+
+    public struct Resolution: Sendable, Equatable {
+        public let contentSegments: [MossTranscriptSegment]
+        /// Canonical speaker IDs that appeared in `contentSegments` AND matched a suffix anchor.
+        public let anchorMappedSpeakerIDs: Set<Int>
+        /// True when at least one suffix anchor matched cleanly so speaker IDs are already in canonical space.
+        public let didApplyBridge: Bool
+        /// True when a segment crossed from `new_audio` deep into the suffix anchor region (caller should retry unanchored).
+        public let straddledAnchorBoundary: Bool
+    }
+
+    /// Assembles `[new_audio] + [1.8s silence] + [Anchor 1] + [1.0s silence] + ...` when total duration stays <= 58.0s.
+    /// Returns `nil` if `anchors` is empty or `new_audio` leaves insufficient headroom inside MOSS's single window.
+    public static func prepare(
+        newAudioPCM: [Float],
+        anchors: [MossSpeakerAnchor],
+        maxCombinedSeconds: Double = maxCombinedSeconds
+    ) -> PreparedBridge? {
+        guard !newAudioPCM.isEmpty, !anchors.isEmpty else { return nil }
+        let sr = Double(sampleRate)
+        let contentDuration = Double(newAudioPCM.count) / sr
+        let remainingBudget = maxCombinedSeconds - contentDuration - leadSilenceSeconds
+        guard remainingBudget >= minAnchorSeconds else { return nil }
+
+        let minSamples = Int((minAnchorSeconds * sr).rounded())
+        var uniqueAnchors: [MossSpeakerAnchor] = []
+        var seenIDs = Set<Int>()
+        for anchor in anchors {
+            guard anchor.canonicalSpeakerID > 0,
+                  anchor.pcm16k.count >= minSamples,
+                  seenIDs.insert(anchor.canonicalSpeakerID).inserted else { continue }
+            uniqueAnchors.append(anchor)
+            if uniqueAnchors.count >= maxAnchors { break }
+        }
+        guard !uniqueAnchors.isEmpty else { return nil }
+
+        var chosen: [(id: Int, pcm: [Float])] = []
+        let targetRMS = activeSpeechRMS(of: newAudioPCM)
+        var usedSuffix = 0.0
+        for anchor in uniqueAnchors {
+            let gap = chosen.isEmpty ? 0.0 : interAnchorSilenceSeconds
+            let availableForThis = remainingBudget - usedSuffix - gap
+            guard availableForThis >= minAnchorSeconds else { break }
+            let preferredMax = remainingBudget >= 9.5 ? idealAnchorSeconds : compactAnchorSeconds
+            let clipSec = min(preferredMax, availableForThis, Double(anchor.pcm16k.count) / sr)
+            let clipSamples = Int((clipSec * sr).rounded())
+            guard clipSamples >= minSamples else { break }
+            let normalized = matchLevelAndFade(Array(anchor.pcm16k.prefix(clipSamples)), targetRMS: targetRMS)
+            chosen.append((anchor.canonicalSpeakerID, normalized))
+            usedSuffix += gap + Double(normalized.count) / sr
+        }
+        guard !chosen.isEmpty else { return nil }
+
+        let leadSilenceCount = Int((leadSilenceSeconds * sr).rounded())
+        let interSilenceCount = Int((interAnchorSilenceSeconds * sr).rounded())
+        let totalSamples = newAudioPCM.count
+            + leadSilenceCount
+            + chosen.reduce(0) { $0 + $1.pcm.count }
+            + max(0, chosen.count - 1) * interSilenceCount
+
+        var combined = [Float]()
+        combined.reserveCapacity(totalSamples)
+        combined.append(contentsOf: newAudioPCM)
+        combined.append(contentsOf: repeatElement(Float(0), count: leadSilenceCount))
+
+        var placed: [PlacedAnchor] = []
+        for (idx, item) in chosen.enumerated() {
+            if idx > 0 {
+                combined.append(contentsOf: repeatElement(Float(0), count: interSilenceCount))
+            }
+            let startSec = Double(combined.count) / sr
+            combined.append(contentsOf: item.pcm)
+            let endSec = Double(combined.count) / sr
+            placed.append(PlacedAnchor(canonicalSpeakerID: item.id, startSeconds: startSec, endSeconds: endSec))
+        }
+
+        return PreparedBridge(combinedPCM: combined, contentDuration: contentDuration, anchors: placed)
+    }
+
+    /// Resolves local MOSS speaker labels against placed suffix anchors via exact 1-to-1 maximum-overlap
+    /// bipartite assignment, strips all suffix anchor segments, and remaps content segments into canonical space.
+    public static func resolve(
+        segments: [MossTranscriptSegment],
+        bridge: PreparedBridge,
+        reservedSpeakerIDs: Set<Int> = []
+    ) -> Resolution {
+        let contentDuration = bridge.contentDuration
+        let contentCutoffStart = contentDuration + 0.35
+        let contentCutoffMid = contentDuration + 0.15
+        let straddleThreshold = contentDuration + 1.30
+
+        var rawContent: [MossTranscriptSegment] = []
+        var anchorSegs: [MossTranscriptSegment] = []
+        var straddled = false
+
+        for seg in segments {
+            let s = max(0, seg.start)
+            let e = max(s, seg.end)
+            let mid = (s + e) * 0.5
+            if s < contentDuration - 0.15 && e > straddleThreshold {
+                straddled = true
+            }
+            if s < contentCutoffStart && mid <= contentCutoffMid {
+                var clamped = seg
+                clamped.start = min(s, contentDuration)
+                clamped.end = max(clamped.start, min(e, contentDuration))
+                rawContent.append(clamped)
+            } else {
+                anchorSegs.append(seg)
+            }
+        }
+
+        if straddled {
+            return Resolution(
+                contentSegments: rawContent,
+                anchorMappedSpeakerIDs: [],
+                didApplyBridge: false,
+                straddledAnchorBoundary: true
+            )
+        }
+
+        var overlapByLocal: [Int: [Int: Double]] = [:]
+        var totalOverlapByAnchor: [Int: Double] = [:]
+        for seg in anchorSegs {
+            guard let localNum = seg.speakerNumber, localNum > 0 else { continue }
+            let s = seg.start
+            let e = max(s, seg.end)
+            for anchor in bridge.anchors {
+                let winStart = max(contentDuration + 0.35, anchor.startSeconds - 0.35)
+                let winEnd = anchor.endSeconds + 0.45
+                let ov = max(0.0, min(e, winEnd) - max(s, winStart))
+                if ov > 0 {
+                    overlapByLocal[localNum, default: [:]][anchor.canonicalSpeakerID, default: 0] += ov
+                    totalOverlapByAnchor[anchor.canonicalSpeakerID, default: 0] += ov
+                }
+            }
+        }
+
+        var collapsedLocals = Set<Int>()
+        for (localNum, perAnchor) in overlapByLocal {
+            var strongHits = 0
+            for anchor in bridge.anchors {
+                let ov = perAnchor[anchor.canonicalSpeakerID] ?? 0
+                if ov >= max(0.60, anchor.duration * 0.40) {
+                    strongHits += 1
+                }
+            }
+            if strongHits >= 2 {
+                collapsedLocals.insert(localNum)
+            }
+        }
+
+        let candidateLocals = overlapByLocal.keys.filter { !collapsedLocals.contains($0) }.sorted()
+        let anchorList = bridge.anchors
+        var weights = Array(repeating: Array(repeating: -1.0, count: anchorList.count), count: candidateLocals.count)
+        for (li, localNum) in candidateLocals.enumerated() {
+            let perAnchor = overlapByLocal[localNum] ?? [:]
+            for (ai, anchor) in anchorList.enumerated() {
+                let ov = perAnchor[anchor.canonicalSpeakerID] ?? 0
+                let minReq = min(minOverlapSeconds, anchor.duration * 0.25)
+                let anchorTotal = totalOverlapByAnchor[anchor.canonicalSpeakerID] ?? 0
+                guard ov >= minReq, anchorTotal > 0, (ov / anchorTotal) >= minAnchorDominanceRatio else { continue }
+                weights[li][ai] = ov
+            }
+        }
+
+        var bestSum = 0.0
+        var bestAssign: [Int: Int] = [:]
+        var curAssign: [Int: Int] = [:]
+        var usedAnchors = [Bool](repeating: false, count: anchorList.count)
+
+        func dfs(_ idx: Int, _ sum: Double) {
+            if idx == candidateLocals.count {
+                if sum > bestSum {
+                    bestSum = sum
+                    bestAssign = curAssign
+                }
+                return
+            }
+            dfs(idx + 1, sum)
+            for ai in 0..<anchorList.count where !usedAnchors[ai] && weights[idx][ai] > 0 {
+                usedAnchors[ai] = true
+                curAssign[candidateLocals[idx]] = anchorList[ai].canonicalSpeakerID
+                dfs(idx + 1, sum + weights[idx][ai])
+                curAssign.removeValue(forKey: candidateLocals[idx])
+                usedAnchors[ai] = false
+            }
+        }
+        dfs(0, 0.0)
+
+        guard !bestAssign.isEmpty else {
+            return Resolution(
+                contentSegments: rawContent,
+                anchorMappedSpeakerIDs: [],
+                didApplyBridge: false,
+                straddledAnchorBoundary: false
+            )
+        }
+
+        var nextFresh = max(
+            reservedSpeakerIDs.max() ?? 0,
+            anchorList.map(\.canonicalSpeakerID).max() ?? 0
+        ) + 1
+        var unmatchedRemap: [Int: Int] = [:]
+        var contentMappedCanonicals = Set<Int>()
+        var remappedContent: [MossTranscriptSegment] = []
+        remappedContent.reserveCapacity(rawContent.count)
+
+        for seg in rawContent {
+            var copy = seg
+            if let localNum = seg.speakerNumber, localNum > 0 {
+                if let canonical = bestAssign[localNum] {
+                    copy.speaker = String(format: "S%02d", canonical)
+                    contentMappedCanonicals.insert(canonical)
+                } else {
+                    let fresh: Int
+                    if let existing = unmatchedRemap[localNum] {
+                        fresh = existing
+                    } else {
+                        fresh = nextFresh
+                        unmatchedRemap[localNum] = fresh
+                        nextFresh += 1
+                    }
+                    copy.speaker = String(format: "S%02d", fresh)
+                }
+            }
+            remappedContent.append(copy)
+        }
+
+        return Resolution(
+            contentSegments: remappedContent,
+            anchorMappedSpeakerIDs: contentMappedCanonicals,
+            didApplyBridge: true,
+            straddledAnchorBoundary: false
+        )
+    }
+
+    private static func activeSpeechRMS(of pcm: [Float]) -> Float {
+        let frameLen = 320 // 20 ms @ 16 kHz
+        guard pcm.count >= frameLen else { return 0.07 }
+        var frameRMS: [Float] = []
+        frameRMS.reserveCapacity(pcm.count / frameLen)
+        var pos = 0
+        while pos + frameLen <= pcm.count {
+            var sumSq: Float = 0
+            for i in pos..<(pos + frameLen) {
+                let s = pcm[i]
+                sumSq += s * s
+            }
+            frameRMS.append(sqrt(sumSq / Float(frameLen)))
+            pos += frameLen
+        }
+        guard !frameRMS.isEmpty else { return 0.07 }
+        let sorted = frameRMS.sorted()
+        let p90 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.90))]
+        return max(0.04, min(0.12, p90 > 0.005 ? p90 : 0.07))
+    }
+
+    private static func matchLevelAndFade(_ pcm: [Float], targetRMS: Float) -> [Float] {
+        guard !pcm.isEmpty else { return pcm }
+        let anchorRMS = activeSpeechRMS(of: pcm)
+        let rawGain = anchorRMS > 0.002 ? (targetRMS / anchorRMS) : 1.0
+        let gain = max(0.35, min(6.0, rawGain))
+
+        var out = [Float](repeating: 0, count: pcm.count)
+        var peak: Float = 0
+        for i in 0..<pcm.count {
+            let v = pcm[i] * gain
+            let a = abs(v)
+            if a > peak { peak = a }
+            out[i] = v
+        }
+        if peak > 0.85 {
+            let scale = 0.85 / peak
+            for i in 0..<out.count { out[i] *= scale }
+        }
+
+        let fadeSamples = min(160, out.count / 4)
+        if fadeSamples > 1 {
+            for i in 0..<fadeSamples {
+                let w = 0.5 * (1.0 - cos(Float.pi * Float(i) / Float(fadeSamples)))
+                out[i] *= w
+                out[out.count - 1 - i] *= w
+            }
+        }
+        return out
+    }
+}

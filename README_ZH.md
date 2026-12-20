@@ -11,10 +11,12 @@
 ## 核心规格一览
 
 - **上游模型**：[`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)（`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`，Apache-2.0）
-- 10 个模型文件合计 **`903.2 MiB`**（`947,068,020` 字节）。
+- **模型体积**：10 个模型文件合计 **`903.2 MiB`**（`947,068,020` 字节）
 - **上下文窗口**：**`2048` tokens**（每窗约 55–60 秒，导出脚本另支持 `1024` / `4096`）
-- **目标硬件**：8 GB+ iPhone（iPhone 15 Pro / 16 / 17 / 18 Pro，iOS 27+）与 Apple Silicon Mac（macOS 27+）。流式解析器、净化器、分词器与 80-mel 前端可独立运行于 **iOS 17+ / macOS 14+**
-- **内存占用**：常驻 `~1.16 GiB` · 活跃中位 `1,881 MiB` · 峰值 `2,333 MiB`（`mmap` int8 词嵌入常驻 `< 3 MiB`）
+- **目标硬件**：8 GB+ iPhone（iPhone 15 Pro / 16 / 17 / 18 Pro，iOS 27+）与 Apple Silicon Mac（macOS 27+）。流式解析器、净化器、分词器、80-mel 前端与尾置锚点桥接器可独立运行于 **iOS 17+ / macOS 14+**
+- **100%-ANE 单次融合解码**：图内纯 FP16 `causal_mask` + 28 层 `SafeFTZMaxAbsRMSNorm` + 6-bit 单行 `lm_head` + 纯 FP16 两级 argmax（`1187 × 128`）全融合在单一 `mps.fullyPlacedOnANE` + `mps.noGPUActivity` ANE 区域——每 token 提交减半，彻底消除 304 KB logits 回传与 CPU argmax，规避 iOS 后台 CPU/GPU 限频
+- **内存占用与错峰加载**：常驻 `~1.16 GiB` · 活跃中位 `1,881 MiB` · 峰值 `2,333 MiB`（`mmap` int8 词嵌入常驻 `< 3 MiB`）。开启 **`staggeredComponents: true`**（`--staggered`）可让编码器与解码器互斥加载，峰值内存立省 **`~350–450 MiB`** 且零精度损失，适配 iOS 后台低内存预算
+- **原生跨段说话人连贯**：内置 **`MossSuffixAnchorBridge`**，在 2048-token 单窗末尾追加短锚点人声（`1.8s` 静音 + `≤2.5s` 片段），由 MOSS 自身完成跨段 `[S01]` / `[S02]` 身份对齐，时间轴零偏移、无需外部声纹模型
 - **iPhone 18 Pro ANE 实测速度**：278 条真实录音（110 分钟）**平均 `RTF = 0.122`（~8.2 倍实时）**，缓存热加载 **`261–358 ms`**
 - **语音能力**：上游支持 50 多种语言，可进行多说话人分离（`[S01]`、`[S02]`…）、重叠时间戳（插话保留）与每 5 秒数字时间锚点（`12.5 tok/s`）
 
@@ -112,7 +114,7 @@ cd moss-on-iphone
 
 脚本从 [Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/56236d410689ee5c99243761c491810ddee2f0e9/v1/moss-transcribe-diarize-0.9b) 下载固定版本的融合解码模型包，校验清单和每个文件的 SHA-256。使用国内镜像时，在命令前加 `HF_ENDPOINT=https://hf-mirror.com`。
 
-原地升级旧版模型包时，先更新 Swift 推理库，再运行 `./scripts/download_model.sh /已有模型目录`。脚本只下载缺失或有变化的文件。命令行工具加载融合解码器后，`[ready]` 日志会显示 `fused=true`。
+原地升级旧版模型包时，先更新 Swift 推理库，再运行 `./scripts/download_model.sh /已有模型目录`。脚本只下载缺失或有变化的文件。命令行工具加载融合解码器后，`[ready]` 日志会显示 `fused=true`。低内存或 iOS 后台场景可传 `--staggered`（Swift 侧传 `MossLoadOptions(staggeredComponents: true)`）开启编解码错峰加载——先仅驻留编码器完成全部分窗编码、立即释放编码器（`308 MiB`）后再仅加载解码器，峰值内存可降约 `350–450 MiB` 且零精度损失。
 
 ### 2. 在 Mac 上转写一段录音
 
@@ -166,7 +168,8 @@ targets: [
 
 #### iOS 工程落地推荐模式
 1. 优先复用已校验的相同模型。获得同一 App Group 授权的应用可以共用一份权重。单个应用可以按需下载到 `Application Support` 目录，并排除 iCloud 备份。
-2. 串行转写时复用同一个 `MossCoreAIEngine` 实例。后台任务传入 `MossLoadOptions(allowCompile: false)`，闲置后释放引擎。
+2. 串行转写时复用同一个 `MossCoreAIEngine` 实例。iOS 后台任务传入 `MossLoadOptions(allowCompile: false, staggeredComponents: true)`，既避免后台触发冷编译，又能把峰值内存压低 `~350–450 MiB`；闲置后释放引擎。
+3. 多段连续对话中，可通过 `MossTranscribeOptions(speakerAnchors:reservedSpeakerIDs:)` 传入前序片段中各说话人的 `1.5–2.5s` 纯人声片段，由 MOSS 原生保持跨段 `[S01]` / `[S02]` 一致性。
 
 ```swift
 import Foundation
@@ -178,17 +181,30 @@ import MossCoreAI
 final class SpeechService {
     private var engine: MossCoreAIEngine?
 
-    func transcribe(fileURL: URL, modelDir: URL, inBackground: Bool = false) async throws -> MossTranscriptionResult {
+    func transcribe(
+        fileURL: URL,
+        modelDir: URL,
+        inBackground: Bool = false,
+        priorAnchors: [MossSpeakerAnchor] = [],
+        knownSpeakerIDs: Set<Int> = []
+    ) async throws -> MossTranscriptionResult {
         if engine == nil {
-            let loadOpts = MossLoadOptions(allowCompile: !inBackground)
+            let loadOpts = MossLoadOptions(
+                allowCompile: !inBackground,
+                staggeredComponents: inBackground
+            )
             engine = try await MossCoreAIEngine.load(from: modelDir, options: loadOpts) { stage in
                 print("[MOSS] \(stage)") // 可用于驱动首次冷编译进度条
             }
         }
-        return try await engine!.transcribe(audioFileURL: fileURL)
+        let opts = MossTranscribeOptions(
+            speakerAnchors: priorAnchors,
+            reservedSpeakerIDs: knownSpeakerIDs
+        )
+        return try await engine!.transcribe(audioFileURL: fileURL, options: opts)
     }
 
-    /// 闲置释放 ~1.16 GiB 常驻内存；下次加载命中系统缓存仅 ~260–360 ms
+    /// 闲置释放常驻内存；下次加载命中系统缓存仅 ~260–360 ms
     func unloadWhenIdle() {
         engine = nil
     }
@@ -196,7 +212,7 @@ final class SpeechService {
 #endif
 ```
 
-### 4. 独立使用流式解析器与防循环守卫（iOS 17+ / macOS 14+）
+### 4. 独立使用流式解析器、尾置锚点桥接与防循环守卫（iOS 17+ / macOS 14+）
 
 ```swift
 import MossCoreAI
@@ -273,7 +289,37 @@ x_scaled = x / m                                     # 1/m >= 2.44e-4（高于 F
   - `MossTextSanitizer.degenerateCycleTrimCount` 实时拦截周期 `1...24` 的 Token 死循环；
   - `MossTranscriptAdapter.StreamingLoopGuard` 拦截连续重复句（`≥ 4`）、纯数字锚点回声（`≥ 3`）及密集空标签时间循环（间隔 `≤ 1.0s` 连续 4 段即停），同时宽容稀疏咳嗽间隔（最多 7 段）不误截后续语音；
   - `MossTranscriptAdapter.sanitizeSegments` 自动净化中英文拟声词（`[笑声]`、`[Laughter]`、`[clear throat]`、`[coughs]`、`(cough)`）、纯标点碎片、内嵌数字回声（如 `"2530"`）与偶发拒答模板。
-- **超长音频（`> 60.5s`）跨窗说话人编号**：长音频会在静默边界切分为多个 56–60.5s 窗口，并自动隔离各窗匿名标签（避免第 2 窗的 `S01` 盲目并入第 1 窗的 `S01`）；如需跨窗合并同一说话人，可用 `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)` 提取干净的非重叠单人区间送入外部声纹模型（如 CAM++）。
+- **超长音频（`> 60.5s`）跨窗说话人编号**：长音频会在静默边界切分为多个 56–60.5s 窗口，并自动隔离各窗匿名标签（避免第 2 窗的 `S01` 盲目并入第 1 窗的 `S01`）；跨段连续对话可直接用内置 `MossSuffixAnchorBridge`（见下文）做原生桥接，也可配合 `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)` 提取干净的非重叠单人区间送入外部声纹模型（如 CAM++）。
+
+</details>
+
+<details>
+<summary><strong>4. 100%-ANE 融合解码、错峰加载与为何坚持 6-bit 而非 4-bit</strong></summary>
+
+- **为什么 100%-ANE 融合解码对 iOS 至关重要**：旧版 Core AI 导出方案每解码 1 个 token 需先在 ANE 跑完 `extend`，再额外提交一次 `lm_head`、将 `304 KB` 的 151,936 维 FP16 logits 拷贝回 CPU 做 argmax，并每步从 CPU 回写 `causal_mask`。在 iOS 后台唤醒或机身温控限频时，CPU/GPU 侧开销会明显拖慢速度。本项目将图内纯 FP16 `causal_mask`、活跃槽位切片、6-bit 单行 `lm_head` 与纯 FP16 两级 `amax + where + amin` argmax（`1187 × 128`）全部融进 `extend_2048_{8,16,64}` 单一 ANE 区域（`mps.fullyPlacedOnANE` + `mps.noGPUActivity`），每步仅回传 4 字节 `[best_block, best_inner]`，28 层实权数值逐 token 一致。
+- **为什么用「6-bit + 错峰加载」替代 4-bit 量化**：
+  - 在 Mac A/B 实测中，4-bit KMeans 调色板量化虽能把 `decoder.aimodel` 从 `435.5 MiB` 压到 `326.5 MiB`（同样 100%-ANE PASS），但在英文多人对话上**丢失了 `[S02]` 说话人切换**，且专有名词识别退化（如 `Emil` → `Amiel`）。
+  - 相比牺牲说话人分离精度，`MossLoadOptions(staggeredComponents: true)`（CLI `--staggered`）利用 MOSS 天然的两阶段特性：先仅加载 `audio_encoder.aimodel`（`308.2 MiB`）编码全部窗口，立即彻底释放编码器后再仅加载 `decoder.aimodel`（`435.5 MiB`）。峰值内存直降 **`~350–450 MiB`**，同时 100% 保留 6-bit 精度。
+
+</details>
+
+<details>
+<summary><strong>5. 跨段原生说话人连贯：尾置音频锚点桥接（<code>MossSuffixAnchorBridge</code>）</strong></summary>
+
+MOSS 的 `[S01]`、`[S02]` 编号仅在单个 2048-token 窗口内有效；连续 30–45 秒分段转写时，只要下一段换了另一位说话人先开口，编号就会互换。
+
+**工作机制（`MossSuffixAnchorBridge`）**
+1. 从前序已转写片段中提取最多 3 位规范说话人的干净非重叠单人片段（各 `1.4–2.5s`，可用 `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)` 提取）。
+2. 在新音频**末尾**拼接 `1.8s` 前置静音 + 各锚点（锚点间 `1.0s` 静音），保证总长 `≤ 58.0s` 留在同一 2048-token 窗口内：
+   ```text
+   [ 新音频 (0 .. D) ] + [ 1.8s 静音 ] + [ 锚点 S01 (≤2.5s) ] + [ 1.0s 静音 ] + [ 锚点 S02 (≤2.5s) ]
+   ```
+   锚点会温和对齐到新音频的有效人声 RMS 并做 10 ms 淡入淡出，避免 Whisper 30s 窗内全局 log-mel 归一化把较轻锚点压扁。
+3. MOSS 一次解码完成后，`MossSuffixAnchorBridge.resolve(...)` 对尾置锚点区间的输出做精确 1-to-1 最大重叠二分匹配，剥离全部锚点文字、把新音频里的局部编号直接重映射为规范编号，并为未匹配的新增说话人分配高于 `reservedSpeakerIDs` 的不冲突编号。
+
+**为什么选「尾置」而非「前置」**
+- 实测前置锚点（`0.7s` 间隔）在「锚点与新音频开头同属一人」的极端边界下会被 MOSS 合并成同一句，存在丢字或锚点文字泄漏风险。
+- 尾置 `1.8s` 静音方案在同样最坏边界下仍能清晰切分，**新音频时间戳 `0 .. D` 保持 0 偏移**；并内置静音防泄漏（新音频无语音时返回空）、跨界/无标签自动无锚点重试，以及单局部编号覆盖双锚点时的坍缩保护（拒绝误锁）。
 
 </details>
 

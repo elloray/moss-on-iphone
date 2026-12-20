@@ -9,6 +9,7 @@ struct MossCLI {
         var audioPaths = [String]()
         var englishPrompt = false
         var rawOutput = false
+        var staggered = false
 
         var i = 0
         while i < args.count {
@@ -20,6 +21,8 @@ struct MossCLI {
                 englishPrompt = true
             case "--raw":
                 rawOutput = true
+            case "--staggered":
+                staggered = true
             case "--help", "-h":
                 printUsage()
                 return
@@ -42,12 +45,13 @@ struct MossCLI {
         do {
             let modelURL = URL(fileURLWithPath: modelPath, isDirectory: true)
             let loadT0 = ContinuousClock.now
-            let engine = try await MossCoreAIEngine.load(from: modelURL) { stage in
+            let loadOptions = MossLoadOptions(staggeredComponents: staggered)
+            let engine = try await MossCoreAIEngine.load(from: modelURL, options: loadOptions) { stage in
                 fputs("[load] \(stage)\n", stderr)
             }
             let loadDur = loadT0.duration(to: .now)
             let loadMs = Int(loadDur.components.seconds * 1000) + Int(loadDur.components.attoseconds / 1_000_000_000_000_000)
-            fputs("[ready] cacheHit=\(engine.cacheHit) fused=\(engine.isFusedDecode) loadMs=\(loadMs) ctx=\(engine.contextLength)\n", stderr)
+            fputs("[ready] cacheHit=\(engine.cacheHit) fused=\(engine.isFusedDecode) staggered=\(engine.isStaggeredComponents) loadMs=\(loadMs) ctx=\(engine.contextLength)\n", stderr)
 
             let options = MossTranscribeOptions(preferChinesePrompt: !englishPrompt)
             for path in audioPaths {
@@ -83,12 +87,13 @@ struct MossCLI {
     private static func printUsage() {
         fputs(
             """
-            Usage: moss-cli --model <moss-bundle-dir> [--en] [--raw] <audio1.wav|m4a|caf> [...]
+            Usage: moss-cli --model <moss-bundle-dir> [--en] [--raw] [--staggered] <audio1.wav|m4a|caf> [...]
 
             Options:
               -m, --model <dir>   Path to exported/downloaded MOSS-Transcribe-Diarize Core AI bundle
               --en                Use canonical English instruction prompt (default: Chinese)
               --raw               Print raw [start][Sxx]text[end] decoder output
+              --staggered         Load encoder & decoder one at a time (~350-450 MiB lower peak RAM)
               -h, --help          Show this help
 
             """,

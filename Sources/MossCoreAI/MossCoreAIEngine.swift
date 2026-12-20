@@ -102,12 +102,16 @@ public struct MossLoadOptions: Sendable {
     public var allowCompile: Bool
     /// Set `true` if loading precompiled `.aimodelc` artifacts directly instead of portable `.aimodel`.
     public var precompiled: Bool
+    /// When `true`, loads the audio encoder and decoder strictly one at a time (encode all windows -> release
+    /// encoder -> load decoder -> decode), cutting peak RAM by ~350–450 MiB with zero accuracy loss.
+    public var staggeredComponents: Bool
 
     public static let `default` = MossLoadOptions()
 
-    public init(allowCompile: Bool = true, precompiled: Bool = false) {
+    public init(allowCompile: Bool = true, precompiled: Bool = false, staggeredComponents: Bool = false) {
         self.allowCompile = allowCompile
         self.precompiled = precompiled
+        self.staggeredComponents = staggeredComponents
     }
 }
 
@@ -121,6 +125,13 @@ public struct MossTranscribeOptions: Sendable {
     public var sanitizeOutput: Bool
     public var windowTargetSeconds: Double?
     public var windowMaxSeconds: Double?
+    /// Optional trailing single-speaker reference snippets (1.2–2.5 s each) from earlier chunks of the same
+    /// conversation. When provided and total duration fits within MOSS's single 2048-token window (<= 58.0 s),
+    /// MOSS natively bridges cross-chunk speaker IDs via `MossSuffixAnchorBridge` with zero timestamp shift.
+    public var speakerAnchors: [MossSpeakerAnchor]
+    /// Canonical speaker IDs already assigned in earlier chunks of the conversation so newly discovered
+    /// unanchored speakers allocate fresh non-colliding IDs above `reservedSpeakerIDs`.
+    public var reservedSpeakerIDs: Set<Int>
 
     public static let `default` = MossTranscribeOptions()
 
@@ -132,7 +143,9 @@ public struct MossTranscribeOptions: Sendable {
         enableLoopGuard: Bool = true,
         sanitizeOutput: Bool = true,
         windowTargetSeconds: Double? = nil,
-        windowMaxSeconds: Double? = nil
+        windowMaxSeconds: Double? = nil,
+        speakerAnchors: [MossSpeakerAnchor] = [],
+        reservedSpeakerIDs: Set<Int> = []
     ) {
         self.preferChinesePrompt = preferChinesePrompt
         self.includeTimestamps = includeTimestamps
@@ -142,6 +155,8 @@ public struct MossTranscribeOptions: Sendable {
         self.sanitizeOutput = sanitizeOutput
         self.windowTargetSeconds = windowTargetSeconds
         self.windowMaxSeconds = windowMaxSeconds
+        self.speakerAnchors = speakerAnchors
+        self.reservedSpeakerIDs = reservedSpeakerIDs
     }
 }
 
@@ -161,6 +176,10 @@ public struct MossTranscriptionResult: Equatable, Sendable {
     public let tokenCount: Int
     /// Total input audio duration in seconds.
     public let audioSeconds: Double
+    /// Canonical session speaker IDs confirmed natively via `MossSuffixAnchorBridge`.
+    public let anchorMappedSpeakerIDs: Set<Int>
+    /// True when `MossSuffixAnchorBridge` resolved canonical/session speaker numbering.
+    public let didApplyAnchorBridge: Bool
 
     /// Real-time factor (`inferenceSeconds / audioSeconds`); lower is faster (`0.12` = 8.3x realtime).
     public var rtf: Double {
@@ -174,7 +193,9 @@ public struct MossTranscriptionResult: Equatable, Sendable {
         usedFallback: Bool,
         latencyMs: Int,
         tokenCount: Int,
-        audioSeconds: Double
+        audioSeconds: Double,
+        anchorMappedSpeakerIDs: Set<Int> = [],
+        didApplyAnchorBridge: Bool = false
     ) {
         self.segments = segments
         self.plainText = plainText
@@ -183,6 +204,8 @@ public struct MossTranscriptionResult: Equatable, Sendable {
         self.latencyMs = latencyMs
         self.tokenCount = tokenCount
         self.audioSeconds = audioSeconds
+        self.anchorMappedSpeakerIDs = anchorMappedSpeakerIDs
+        self.didApplyAnchorBridge = didApplyAnchorBridge
     }
 }
 
@@ -218,18 +241,81 @@ public struct MossBundleMetadata: Decodable, Sendable {
 /// and zero-copy `mmap` int8 token embeddings with zero third-party inference SDKs.
 @available(iOS 27.0, macOS 27.0, *)
 public actor MossCoreAIEngine {
+    private final class EncoderSlot {
+        let model: AIModel
+        let fn: InferenceFunction
+        var melBuf: NDArray
+
+        init(model: AIModel, fn: InferenceFunction, melBuf: NDArray) {
+            self.model = model
+            self.fn = fn
+            self.melBuf = melBuf
+        }
+    }
+
+    private final class DecoderSlot {
+        let model: AIModel
+        let extendFns: [Int: InferenceFunction]
+        let lmHeadFn: InferenceFunction?
+        let isFusedDecode: Bool
+        var kCache: NDArray
+        var vCache: NDArray
+        let kBytes: Int
+        let vBytes: Int
+        var decX: NDArray
+        var decPos: NDArray
+        var decStep: NDArray
+        var decTargetPos: NDArray?
+        var decMask: NDArray?
+        var lmIn: NDArray?
+
+        init(
+            model: AIModel,
+            extendFns: [Int: InferenceFunction],
+            lmHeadFn: InferenceFunction?,
+            isFusedDecode: Bool,
+            kCache: NDArray,
+            vCache: NDArray,
+            kBytes: Int,
+            vBytes: Int,
+            decX: NDArray,
+            decPos: NDArray,
+            decStep: NDArray,
+            decTargetPos: NDArray?,
+            decMask: NDArray?,
+            lmIn: NDArray?
+        ) {
+            self.model = model
+            self.extendFns = extendFns
+            self.lmHeadFn = lmHeadFn
+            self.isFusedDecode = isFusedDecode
+            self.kCache = kCache
+            self.vCache = vCache
+            self.kBytes = kBytes
+            self.vBytes = vBytes
+            self.decX = decX
+            self.decPos = decPos
+            self.decStep = decStep
+            self.decTargetPos = decTargetPos
+            self.decMask = decMask
+            self.lmIn = lmIn
+        }
+    }
+
     /// True when both encoder and decoder loaded directly from pre-specialized ANE cache (`~260–360 ms`).
     public nonisolated let cacheHit: Bool
     /// Decoder context window length (`2048` by default, holding ~56–60s continuous audio per pass).
     public nonisolated let contextLength: Int
     /// True when the loaded decoder fuses in-graph `causal_mask`, `lm_head`, and two-stage ANE FP16 argmax.
     public nonisolated let isFusedDecode: Bool
+    /// True when encoder and decoder are loaded strictly one at a time to lower peak memory.
+    public nonisolated let isStaggeredComponents: Bool
 
-    private let encoderModel: AIModel
-    private let decoderModel: AIModel
-    private let encFn: InferenceFunction
-    private let extendFns: [Int: InferenceFunction]
-    private let lmHeadFn: InferenceFunction?
+    private let encoderURL: URL
+    private let decoderURL: URL
+    private let reloadOptions: MossLoadOptions
+    private var encoderSlot: EncoderSlot?
+    private var decoderSlot: DecoderSlot?
     private let argmaxBlockSize: Int
     private let embedder: MossMappedEmbeddings
     private let tokenizer: MossTokenizer
@@ -241,20 +327,6 @@ public actor MossCoreAIEngine {
     private let tokensPerSecond: Double
     private let markerEverySeconds: Int
     private let enableTimeMarker: Bool
-
-    private var kCache: NDArray
-    private var vCache: NDArray
-    private let kBytes: Int
-    private let vBytes: Int
-
-    // Reusable decode & encoder buffers (zero per-token allocations during autoregressive decode)
-    private var decX: NDArray
-    private var decPos: NDArray
-    private var decStep: NDArray
-    private var decTargetPos: NDArray?
-    private var decMask: NDArray?
-    private var lmIn: NDArray?
-    private var encMelBuf: NDArray
 
     private static let aneOptions = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
 
@@ -282,26 +354,44 @@ public actor MossCoreAIEngine {
         let decURL = bundleURL.appending(path: decName, directoryHint: .isDirectory)
         let embURL = bundleURL.appending(path: embName)
         let tokURL = bundleURL.appending(path: "tokenizer/tokenizer.json")
-
-        // Specialize the heavier decoder first while the encoder is not yet resident, lowering first-run peak RAM.
-        try await progress?("Loading MOSS decoder (ANE)")
-        let (decModel, decHit) = try await loadComponent(at: decURL, options: options, component: "decoder")
-        try Task.checkCancellation()
-
-        try await progress?("Loading MOSS audio encoder (ANE)")
-        let (encModel, encHit) = try await loadComponent(at: encURL, options: options, component: "audio_encoder")
-        try Task.checkCancellation()
+        let contextLength = meta.language.max_context_length
 
         try await progress?("Loading tokenizer and mmap int8 embeddings")
         let tokenizer = try MossTokenizer(tokenizerJSONURL: tokURL)
         let embedder = try MossMappedEmbeddings(url: embURL)
         try Task.checkCancellation()
 
+        // Specialize/verify the heavier decoder first while the encoder is not yet resident.
+        // In staggered mode, release decoder immediately after verification so encoder and decoder
+        // never coexist in RAM simultaneously.
+        try await progress?("Loading MOSS decoder (ANE)")
+        let decHit: Bool
+        let isFused: Bool
+        let initialDecoderSlot: DecoderSlot?
+        do {
+            let (decModel, hit) = try await loadComponent(at: decURL, options: options, component: "decoder")
+            decHit = hit
+            let slot = try makeDecoderSlot(model: decModel, contextLength: contextLength)
+            isFused = slot.isFusedDecode
+            initialDecoderSlot = options.staggeredComponents ? nil : slot
+        }
+        try Task.checkCancellation()
+
+        try await progress?("Loading MOSS audio encoder (ANE)")
+        let (encModel, encHit) = try await loadComponent(at: encURL, options: options, component: "audio_encoder")
+        let initialEncoderSlot = try makeEncoderSlot(model: encModel)
+        try Task.checkCancellation()
+
         try await progress?("Initializing Core AI inference entrypoints")
-        return try MossCoreAIEngine(
-            encoderModel: encModel,
-            decoderModel: decModel,
-            cacheHit: options.precompiled ? true : (encHit && decHit),
+        let isPrecompiled = options.precompiled || encURL.pathExtension.lowercased() == "aimodelc" || decURL.pathExtension.lowercased() == "aimodelc"
+        return MossCoreAIEngine(
+            encoderURL: encURL,
+            decoderURL: decURL,
+            reloadOptions: MossLoadOptions(allowCompile: false, precompiled: isPrecompiled, staggeredComponents: options.staggeredComponents),
+            initialEncoderSlot: initialEncoderSlot,
+            initialDecoderSlot: initialDecoderSlot,
+            isFusedDecode: isFused,
+            cacheHit: isPrecompiled ? true : (encHit && decHit),
             embedder: embedder,
             tokenizer: tokenizer,
             metadata: meta
@@ -345,32 +435,10 @@ public actor MossCoreAIEngine {
         }
     }
 
-    private init(
-        encoderModel: AIModel,
-        decoderModel: AIModel,
-        cacheHit: Bool,
-        embedder: MossMappedEmbeddings,
-        tokenizer: MossTokenizer,
-        metadata: MossBundleMetadata
-    ) throws {
-        self.encoderModel = encoderModel
-        self.decoderModel = decoderModel
-        self.cacheHit = cacheHit
-        self.embedder = embedder
-        self.tokenizer = tokenizer
-        self.contextLength = metadata.language.max_context_length
-        self.hiddenSize = embedder.hiddenSize
-        self.vocabSize = embedder.vocabSize
-        self.eosTokenIDs = Set(metadata.language.eos_token_ids ?? [tokenizer.endOfTextID, tokenizer.imEndID])
-        self.audioPadID = metadata.asr?.audio_pad_token_id ?? tokenizer.audioPadID
-        self.tokensPerSecond = metadata.asr?.audio_tokens_per_second ?? 12.5
-        self.markerEverySeconds = metadata.asr?.time_marker_every_seconds ?? 5
-        self.enableTimeMarker = metadata.asr?.enable_time_marker ?? true
-        self.argmaxBlockSize = max(1, metadata.language.argmax_block_size ?? 128)
-
+    private static func makeEncoderSlot(model: AIModel) throws -> EncoderSlot {
         let enc: InferenceFunction
         do {
-            guard let loaded = try encoderModel.loadFunction(named: "main") else {
+            guard let loaded = try model.loadFunction(named: "main") else {
                 throw MossASRError.missingEntrypoint("audio_encoder.main returned nil.")
             }
             enc = loaded
@@ -379,11 +447,16 @@ public actor MossCoreAIEngine {
         } catch {
             throw MossASRError.missingEntrypoint("audio_encoder.main: \(error.localizedDescription)")
         }
-        self.encFn = enc
+        guard case .ndArray(let melDesc) = enc.descriptor.inputDescriptor(of: "mel_features") else {
+            throw MossASRError.missingEntrypoint("audio_encoder.main missing mel_features descriptor.")
+        }
+        return EncoderSlot(model: model, fn: enc, melBuf: NDArray(descriptor: melDesc))
+    }
 
+    private static func makeDecoderSlot(model: AIModel, contextLength: Int) throws -> DecoderSlot {
         var exts = [Int: InferenceFunction]()
         for q in [8, 16, 64] {
-            if let fn = try? decoderModel.loadFunction(named: "extend_\(contextLength)_\(q)") {
+            if let fn = try? model.loadFunction(named: "extend_\(contextLength)_\(q)") {
                 exts[q] = fn
             }
         }
@@ -392,32 +465,26 @@ public actor MossCoreAIEngine {
               case .ndArray(let vDesc) = ext8.descriptor.stateDescriptor(of: "value_cache"),
               case .ndArray(let xDesc8) = ext8.descriptor.inputDescriptor(of: "transformer_input"),
               case .ndArray(let posDesc8) = ext8.descriptor.inputDescriptor(of: "position_ids"),
-              case .ndArray(let stepDesc8) = ext8.descriptor.inputDescriptor(of: "in_step"),
-              case .ndArray(let melDesc) = enc.descriptor.inputDescriptor(of: "mel_features") else {
-            throw MossASRError.missingEntrypoint("Incomplete decoder/encoder tensor descriptors.")
+              case .ndArray(let stepDesc8) = ext8.descriptor.inputDescriptor(of: "in_step") else {
+            throw MossASRError.missingEntrypoint("Incomplete decoder tensor descriptors.")
         }
 
-        self.extendFns = exts
-        self.kCache = NDArray(descriptor: kDesc)
-        self.vCache = NDArray(descriptor: vDesc)
-        self.kBytes = kDesc.minimumByteCount
-        self.vBytes = vDesc.minimumByteCount
-        self.decX = NDArray(descriptor: xDesc8)
-        self.decPos = NDArray(descriptor: posDesc8)
-        self.decStep = NDArray(descriptor: stepDesc8)
-        self.encMelBuf = NDArray(descriptor: melDesc)
-
+        let isFused: Bool
+        let lmHeadFn: InferenceFunction?
+        let decTargetPos: NDArray?
+        let decMask: NDArray?
+        let lmIn: NDArray?
         if case .ndArray(let targetPosDesc8) = ext8.descriptor.inputDescriptor(of: "target_pos_f16"),
            ext8.descriptor.outputDescriptor(of: "next_token_pair") != nil {
-            self.isFusedDecode = true
-            self.lmHeadFn = nil
-            self.decTargetPos = NDArray(descriptor: targetPosDesc8)
-            self.decMask = nil
-            self.lmIn = nil
+            isFused = true
+            lmHeadFn = nil
+            decTargetPos = NDArray(descriptor: targetPosDesc8)
+            decMask = nil
+            lmIn = nil
         } else {
             let lmHead: InferenceFunction
             do {
-                guard let loaded = try decoderModel.loadFunction(named: "lm_head") else {
+                guard let loaded = try model.loadFunction(named: "lm_head") else {
                     throw MossASRError.missingEntrypoint("decoder.lm_head returned nil.")
                 }
                 lmHead = loaded
@@ -430,12 +497,80 @@ public actor MossCoreAIEngine {
                   case .ndArray(let lmInDesc) = lmHead.descriptor.inputDescriptor(of: "hidden_state") else {
                 throw MossASRError.missingEntrypoint("Incomplete legacy decoder causal_mask/lm_head descriptors.")
             }
-            self.isFusedDecode = false
-            self.lmHeadFn = lmHead
-            self.decTargetPos = nil
-            self.decMask = NDArray(descriptor: maskDesc8)
-            self.lmIn = NDArray(descriptor: lmInDesc)
+            isFused = false
+            lmHeadFn = lmHead
+            decTargetPos = nil
+            decMask = NDArray(descriptor: maskDesc8)
+            lmIn = NDArray(descriptor: lmInDesc)
         }
+
+        return DecoderSlot(
+            model: model,
+            extendFns: exts,
+            lmHeadFn: lmHeadFn,
+            isFusedDecode: isFused,
+            kCache: NDArray(descriptor: kDesc),
+            vCache: NDArray(descriptor: vDesc),
+            kBytes: kDesc.minimumByteCount,
+            vBytes: vDesc.minimumByteCount,
+            decX: NDArray(descriptor: xDesc8),
+            decPos: NDArray(descriptor: posDesc8),
+            decStep: NDArray(descriptor: stepDesc8),
+            decTargetPos: decTargetPos,
+            decMask: decMask,
+            lmIn: lmIn
+        )
+    }
+
+    private init(
+        encoderURL: URL,
+        decoderURL: URL,
+        reloadOptions: MossLoadOptions,
+        initialEncoderSlot: EncoderSlot,
+        initialDecoderSlot: DecoderSlot?,
+        isFusedDecode: Bool,
+        cacheHit: Bool,
+        embedder: MossMappedEmbeddings,
+        tokenizer: MossTokenizer,
+        metadata: MossBundleMetadata
+    ) {
+        self.encoderURL = encoderURL
+        self.decoderURL = decoderURL
+        self.reloadOptions = reloadOptions
+        self.isStaggeredComponents = reloadOptions.staggeredComponents
+        self.encoderSlot = initialEncoderSlot
+        self.decoderSlot = initialDecoderSlot
+        self.isFusedDecode = isFusedDecode
+        self.cacheHit = cacheHit
+        self.embedder = embedder
+        self.tokenizer = tokenizer
+        self.contextLength = metadata.language.max_context_length
+        self.hiddenSize = embedder.hiddenSize
+        self.vocabSize = embedder.vocabSize
+        self.eosTokenIDs = Set(metadata.language.eos_token_ids ?? [tokenizer.endOfTextID, tokenizer.imEndID])
+        self.audioPadID = metadata.asr?.audio_pad_token_id ?? tokenizer.audioPadID
+        self.tokensPerSecond = metadata.asr?.audio_tokens_per_second ?? 12.5
+        self.markerEverySeconds = metadata.asr?.time_marker_every_seconds ?? 5
+        self.enableTimeMarker = metadata.asr?.enable_time_marker ?? true
+        self.argmaxBlockSize = max(1, metadata.language.argmax_block_size ?? 128)
+    }
+
+    private func ensureEncoderSlot() async throws -> EncoderSlot {
+        if let existing = encoderSlot { return existing }
+        if isStaggeredComponents { decoderSlot = nil }
+        let (model, _) = try await Self.loadComponent(at: encoderURL, options: reloadOptions, component: "audio_encoder")
+        let slot = try Self.makeEncoderSlot(model: model)
+        encoderSlot = slot
+        return slot
+    }
+
+    private func ensureDecoderSlot() async throws -> DecoderSlot {
+        if let existing = decoderSlot { return existing }
+        if isStaggeredComponents { encoderSlot = nil }
+        let (model, _) = try await Self.loadComponent(at: decoderURL, options: reloadOptions, component: "decoder")
+        let slot = try Self.makeDecoderSlot(model: model, contextLength: contextLength)
+        decoderSlot = slot
+        return slot
     }
 
     /// Convenience entrypoint: loads & resamples an audio file to 16 kHz mono Float32 PCM, then transcribes.
@@ -466,6 +601,72 @@ public actor MossCoreAIEngine {
             )
         }
 
+        // Suffix Audio Anchor Bridge: when prior session speakers are supplied and `new_audio` + suffix fits
+        // inside MOSS's single ctx=2048 window (<= 58.0 s), link cross-chunk speaker IDs natively with 0 timestamp shift.
+        if contextLength >= 2048,
+           !options.speakerAnchors.isEmpty,
+           let bridge = MossSuffixAnchorBridge.prepare(newAudioPCM: pcm16k, anchors: options.speakerAnchors) {
+            let encSlot = try await ensureEncoderSlot()
+            let encoded = try await encodeWindow(pcm16k: bridge.combinedPCM, options: options, encoder: encSlot)
+            if isStaggeredComponents { encoderSlot = nil }
+
+            var rawText = ""
+            var totalTokens = 0
+            if let encoded {
+                let decSlot = try await ensureDecoderSlot()
+                let genTokens = try await runDecoder(
+                    decoder: decSlot,
+                    promptIDs: encoded.promptIDs,
+                    audioEmbeds: encoded.audioEmbeds,
+                    totalAudioTokens: encoded.totalAudioTokens,
+                    maxNewTokensCap: encoded.tokenBudget,
+                    enableLoopGuard: options.enableLoopGuard
+                )
+                rawText = tokenizer.decode(genTokens, skipSpecialTokens: true)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                totalTokens = genTokens.count
+            }
+
+            let combinedDuration = Double(bridge.combinedPCM.count) / Double(MossWhisperMel.sampleRate)
+            let adapted = MossTranscriptAdapter.adapt(
+                rawOutput: rawText,
+                duration: combinedDuration,
+                timeOffset: 0,
+                convertTraditionalToSimplified: options.convertTraditionalToSimplified,
+                recoverTruncatedTail: options.recoverTruncatedTail,
+                compactSpeakers: false,
+                sanitize: options.sanitizeOutput
+            )
+
+            if !adapted.segments.isEmpty {
+                let resolved = MossSuffixAnchorBridge.resolve(
+                    segments: adapted.segments,
+                    bridge: bridge,
+                    reservedSpeakerIDs: options.reservedSpeakerIDs
+                )
+                if !resolved.straddledAnchorBoundary {
+                    let finalSegments = resolved.didApplyBridge
+                        ? resolved.contentSegments
+                        : MossTranscriptAdapter.compactSpeakerIDs(resolved.contentSegments, maxDistinctSpeakers: 12)
+                    let plainText = MossTranscriptAdapter.plainTranscript(from: finalSegments)
+                    let elapsed = start.duration(to: .now)
+                    let ms = max(1, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+                    return MossTranscriptionResult(
+                        segments: finalSegments,
+                        plainText: plainText,
+                        rawOutput: rawText,
+                        usedFallback: false,
+                        latencyMs: ms,
+                        tokenCount: totalTokens,
+                        audioSeconds: totalAudioSec,
+                        anchorMappedSpeakerIDs: resolved.anchorMappedSpeakerIDs,
+                        didApplyAnchorBridge: resolved.didApplyBridge
+                    )
+                }
+            }
+            // Fall through to unanchored decode on straddled/untagged output so anchor text never leaks.
+        }
+
         let targetSec = options.windowTargetSeconds ?? (contextLength >= 2048 ? 56.0 : 26.0)
         let maxSec = options.windowMaxSeconds ?? (contextLength >= 2048 ? 60.5 : 29.5)
         let windows = MossWhisperMel.splitLongAudio(
@@ -475,59 +676,99 @@ public actor MossCoreAIEngine {
             searchWindowSeconds: 4.0
         )
 
-        var allSegments = [MossTranscriptSegment]()
-        var rawOutputs = [String]()
-        var totalTokens = 0
-        var sampleCursor = 0
-        var windowSpeakerOffset = 0
-        var anyFallback = false
+        struct EncodedWindow {
+            let promptIDs: [Int32]
+            let audioEmbeds: [Float16]
+            let totalAudioTokens: Int
+            let windowOffset: Double
+            let windowDuration: Double
+            let tokenBudget: Int
+        }
 
+        // Phase 1: Encode ALL windows with ONLY the audio encoder active in RAM (in staggered mode).
+        var encodedWindows = [EncodedWindow]()
+        encodedWindows.reserveCapacity(windows.count)
+        var sampleCursor = 0
+        let encSlot = try await ensureEncoderSlot()
         for seg in windows {
             try Task.checkCancellation()
             let windowOffset = Double(sampleCursor) / Double(MossWhisperMel.sampleRate)
             let windowDuration = Double(seg.count) / Double(MossWhisperMel.sampleRate)
             sampleCursor += seg.count
-
-            let (rawText, tokCount) = try await transcribeWindow(pcm16k: seg, options: options)
-            totalTokens += tokCount
-            if !rawText.isEmpty {
-                rawOutputs.append(rawText)
+            if let encoded = try await encodeWindow(pcm16k: seg, options: options, encoder: encSlot) {
+                encodedWindows.append(EncodedWindow(
+                    promptIDs: encoded.promptIDs,
+                    audioEmbeds: encoded.audioEmbeds,
+                    totalAudioTokens: encoded.totalAudioTokens,
+                    windowOffset: windowOffset,
+                    windowDuration: windowDuration,
+                    tokenBudget: encoded.tokenBudget
+                ))
             }
+        }
+        if isStaggeredComponents { encoderSlot = nil }
 
-            let adapted = MossTranscriptAdapter.adapt(
-                rawOutput: rawText,
-                duration: windowDuration,
-                timeOffset: windowOffset,
-                convertTraditionalToSimplified: options.convertTraditionalToSimplified,
-                recoverTruncatedTail: options.recoverTruncatedTail,
-                compactSpeakers: false,
-                sanitize: options.sanitizeOutput
-            )
-            if adapted.usedFallback { anyFallback = true }
+        // Phase 2: Decode ALL pre-encoded windows with ONLY the decoder active in RAM (in staggered mode).
+        var allSegments = [MossTranscriptSegment]()
+        var rawOutputs = [String]()
+        var totalTokens = 0
+        var windowSpeakerOffset = 0
+        var anyFallback = false
 
-            if windows.count > 1 {
-                // Isolate per-window anonymous `[S01]/[S02]` IDs so Window 2's `S01` does not
-                // blindly merge with Window 1's `S01`; callers may consolidate via external voiceprints.
-                var localMap: [Int: Int] = [:]
-                var nextLocal = 1
-                for item in adapted.segments {
-                    var copy = item
-                    if let rawNum = item.speakerNumber, rawNum > 0 {
-                        let dense: Int
-                        if let existing = localMap[rawNum] {
-                            dense = existing
-                        } else {
-                            dense = nextLocal
-                            localMap[rawNum] = dense
-                            nextLocal += 1
-                        }
-                        copy.speaker = String(format: "S%02d", windowSpeakerOffset + dense)
-                    }
-                    allSegments.append(copy)
+        if !encodedWindows.isEmpty {
+            let decSlot = try await ensureDecoderSlot()
+            for encoded in encodedWindows {
+                try Task.checkCancellation()
+                let genTokens = try await runDecoder(
+                    decoder: decSlot,
+                    promptIDs: encoded.promptIDs,
+                    audioEmbeds: encoded.audioEmbeds,
+                    totalAudioTokens: encoded.totalAudioTokens,
+                    maxNewTokensCap: encoded.tokenBudget,
+                    enableLoopGuard: options.enableLoopGuard
+                )
+                let rawText = tokenizer.decode(genTokens, skipSpecialTokens: true)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                totalTokens += genTokens.count
+                if !rawText.isEmpty {
+                    rawOutputs.append(rawText)
                 }
-                windowSpeakerOffset += localMap.count
-            } else {
-                allSegments.append(contentsOf: adapted.segments)
+
+                let adapted = MossTranscriptAdapter.adapt(
+                    rawOutput: rawText,
+                    duration: encoded.windowDuration,
+                    timeOffset: encoded.windowOffset,
+                    convertTraditionalToSimplified: options.convertTraditionalToSimplified,
+                    recoverTruncatedTail: options.recoverTruncatedTail,
+                    compactSpeakers: false,
+                    sanitize: options.sanitizeOutput
+                )
+                if adapted.usedFallback { anyFallback = true }
+
+                if windows.count > 1 {
+                    // Isolate per-window anonymous `[S01]/[S02]` IDs so Window 2's `S01` does not
+                    // blindly merge with Window 1's `S01`; callers may consolidate via external voiceprints.
+                    var localMap: [Int: Int] = [:]
+                    var nextLocal = 1
+                    for item in adapted.segments {
+                        var copy = item
+                        if let rawNum = item.speakerNumber, rawNum > 0 {
+                            let dense: Int
+                            if let existing = localMap[rawNum] {
+                                dense = existing
+                            } else {
+                                dense = nextLocal
+                                localMap[rawNum] = dense
+                                nextLocal += 1
+                            }
+                            copy.speaker = String(format: "S%02d", windowSpeakerOffset + dense)
+                        }
+                        allSegments.append(copy)
+                    }
+                    windowSpeakerOffset += localMap.count
+                } else {
+                    allSegments.append(contentsOf: adapted.segments)
+                }
             }
         }
 
@@ -550,9 +791,13 @@ public actor MossCoreAIEngine {
         )
     }
 
-    private func transcribeWindow(pcm16k: [Float], options: MossTranscribeOptions) async throws -> (String, Int) {
+    private func encodeWindow(
+        pcm16k: [Float],
+        options: MossTranscribeOptions,
+        encoder: EncoderSlot
+    ) async throws -> (promptIDs: [Int32], audioEmbeds: [Float16], totalAudioTokens: Int, tokenBudget: Int)? {
         let chunks = MossWhisperMel.packChunks(pcm16k: pcm16k)
-        guard !chunks.isEmpty else { return ("", 0) }
+        guard !chunks.isEmpty else { return nil }
 
         let totalAudioTokens = chunks.reduce(0) { $0 + $1.validTokens }
         var audioEmbeds = [Float16]()
@@ -561,8 +806,8 @@ public actor MossCoreAIEngine {
         // 1. Run 30-second Whisper-medium BC1S audio encoder on ANE
         for chunk in chunks {
             try Task.checkCancellation()
-            Self.fillEncoderInput(mel: &encMelBuf, features: chunk.melFeatures)
-            var outs = try await encFn.run(inputs: ["mel_features": encMelBuf])
+            Self.fillEncoderInput(mel: &encoder.melBuf, features: chunk.melFeatures)
+            var outs = try await encoder.fn.run(inputs: ["mel_features": encoder.melBuf])
             guard let emb = outs.remove("audio_embeds")?.ndArray else {
                 throw MossASRError.inferenceFailed("Encoder did not return audio_embeds tensor.")
             }
@@ -581,21 +826,13 @@ public actor MossCoreAIEngine {
         )
 
         let segmentSeconds = Double(pcm16k.count) / Double(MossWhisperMel.sampleRate)
-        let tokenBudget = min(1024, max(128, Int((segmentSeconds * 28.0).rounded(.up))))
-
-        let genTokens = try await runDecoder(
-            promptIDs: promptIDs,
-            audioEmbeds: audioEmbeds,
-            totalAudioTokens: totalAudioTokens,
-            maxNewTokensCap: tokenBudget,
-            enableLoopGuard: options.enableLoopGuard
-        )
-        let rawText = tokenizer.decode(genTokens, skipSpecialTokens: true)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (rawText, genTokens.count)
+        let cap = contextLength >= 2048 ? 1152 : 1024
+        let tokenBudget = min(cap, max(128, Int((segmentSeconds * 28.0).rounded(.up))))
+        return (promptIDs, audioEmbeds, totalAudioTokens, tokenBudget)
     }
 
     private func runDecoder(
+        decoder: DecoderSlot,
         promptIDs: [Int32],
         audioEmbeds: [Float16],
         totalAudioTokens: Int,
@@ -626,7 +863,7 @@ public actor MossCoreAIEngine {
         }
 
         // 3. Reset KV cache and prefill in aligned 64 -> 16 -> 8 chunks
-        zeroStates()
+        zeroStates(decoder)
         var offset = 0
         var lastHidden: NDArray?
         var lastRow = 0
@@ -636,11 +873,11 @@ public actor MossCoreAIEngine {
             try Task.checkCancellation()
             let rem = L - offset
             let q: Int
-            if rem >= 64, extendFns[64] != nil { q = 64 }
-            else if rem >= 16, extendFns[16] != nil { q = 16 }
+            if rem >= 64, decoder.extendFns[64] != nil { q = 64 }
+            else if rem >= 16, decoder.extendFns[16] != nil { q = 16 }
             else { q = 8 }
             let take = min(rem, q)
-            let fn = extendFns[q]!
+            let fn = decoder.extendFns[q]!
 
             guard case .ndArray(let xDesc) = fn.descriptor.inputDescriptor(of: "transformer_input"),
                   case .ndArray(let posDesc) = fn.descriptor.inputDescriptor(of: "position_ids"),
@@ -676,10 +913,10 @@ public actor MossCoreAIEngine {
             }
 
             var states = InferenceFunction.MutableViews()
-            states.insert(&kCache, for: "key_cache")
-            states.insert(&vCache, for: "value_cache")
+            states.insert(&decoder.kCache, for: "key_cache")
+            states.insert(&decoder.vCache, for: "value_cache")
 
-            if isFusedDecode {
+            if decoder.isFusedDecode {
                 guard case .ndArray(let targetPosDesc) = fn.descriptor.inputDescriptor(of: "target_pos_f16") else {
                     throw MossASRError.missingEntrypoint("Missing target_pos_f16 descriptor on extend_\(contextLength)_\(q).")
                 }
@@ -727,12 +964,12 @@ public actor MossCoreAIEngine {
         }
 
         var nextTok: Int32
-        if isFusedDecode {
+        if decoder.isFusedDecode {
             guard let tok = firstFusedTok else { return [] }
             nextTok = tok
         } else {
             guard let firstHidden = lastHidden else { return [] }
-            nextTok = try await runLMHead(from: firstHidden, rowIndex: lastRow)
+            nextTok = try await runLMHead(decoder: decoder, from: firstHidden, rowIndex: lastRow)
         }
 
         // Seed the 8-token aligned decode window with any partial tail from prompt prefill.
@@ -751,7 +988,7 @@ public actor MossCoreAIEngine {
         }
 
         // 4. Autoregressive greedy decode on ANE
-        let ext8 = extendFns[8]!
+        let ext8 = decoder.extendFns[8]!
         let maxNewTokens = min(maxNewTokensCap, max(32, contextLength - L - 2))
         var genTokens = [Int32]()
         genTokens.reserveCapacity(min(256, maxNewTokens))
@@ -789,25 +1026,25 @@ public actor MossCoreAIEngine {
 
             let validQ = slot + 1
             Self.fillDecodeInputs(
-                x: &decX, pos: &decPos, step: &decStep,
+                x: &decoder.decX, pos: &decoder.decPos, step: &decoder.decStep,
                 window: decCacheWindow, validQ: validQ,
                 aligned: aligned, hiddenSize: hiddenSize, contextLength: contextLength
             )
 
             var states = InferenceFunction.MutableViews()
-            states.insert(&kCache, for: "key_cache")
-            states.insert(&vCache, for: "value_cache")
+            states.insert(&decoder.kCache, for: "key_cache")
+            states.insert(&decoder.vCache, for: "value_cache")
 
-            if isFusedDecode, var targetPosBuf = decTargetPos {
+            if decoder.isFusedDecode, var targetPosBuf = decoder.decTargetPos {
                 targetPosBuf.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, _ in
                     dst[0] = Float16(curPos)
                 }
-                decTargetPos = targetPosBuf
+                decoder.decTargetPos = targetPosBuf
                 var outs = try await ext8.run(
                     inputs: [
-                        "transformer_input": decX,
-                        "position_ids": decPos,
-                        "in_step": decStep,
+                        "transformer_input": decoder.decX,
+                        "position_ids": decoder.decPos,
+                        "in_step": decoder.decStep,
                         "target_pos_f16": targetPosBuf,
                     ],
                     states: consume states
@@ -816,20 +1053,20 @@ public actor MossCoreAIEngine {
                     throw MossASRError.inferenceFailed("Fused decoder did not return next_token_pair.")
                 }
                 nextTok = decodeTokenPair(pair)
-            } else if var maskBuf = decMask {
+            } else if var maskBuf = decoder.decMask {
                 if decMaskAligned == aligned && decMaskValidQ == slot {
                     unmaskDecodeColumn(&maskBuf, query: slot, alignedStep: aligned)
                 } else {
                     fillMask(&maskBuf, alignedStep: aligned, validQ: validQ)
                 }
-                decMask = maskBuf
+                decoder.decMask = maskBuf
                 decMaskAligned = aligned
                 decMaskValidQ = validQ
                 var outs = try await ext8.run(
                     inputs: [
-                        "transformer_input": decX,
-                        "position_ids": decPos,
-                        "in_step": decStep,
+                        "transformer_input": decoder.decX,
+                        "position_ids": decoder.decPos,
+                        "in_step": decoder.decStep,
                         "causal_mask": maskBuf,
                     ],
                     states: consume states
@@ -837,7 +1074,7 @@ public actor MossCoreAIEngine {
                 guard let hOut = outs.remove("hidden_states")?.ndArray else {
                     throw MossASRError.inferenceFailed("Decoder did not return hidden_states.")
                 }
-                nextTok = try await runLMHead(from: hOut, rowIndex: slot)
+                nextTok = try await runLMHead(decoder: decoder, from: hOut, rowIndex: slot)
             } else {
                 throw MossASRError.inferenceFailed("Decoder buffer state is invalid.")
             }
@@ -870,9 +1107,9 @@ public actor MossCoreAIEngine {
         }
     }
 
-    private func zeroStates() {
-        Self.zeroFill(&kCache, bytes: kBytes)
-        Self.zeroFill(&vCache, bytes: vBytes)
+    private func zeroStates(_ decoder: DecoderSlot) {
+        Self.zeroFill(&decoder.kCache, bytes: decoder.kBytes)
+        Self.zeroFill(&decoder.vCache, bytes: decoder.vBytes)
     }
 
     private static func zeroFill(_ array: inout NDArray, bytes: Int) {
@@ -1007,12 +1244,12 @@ public actor MossCoreAIEngine {
         return idx < vocabSize ? Int32(idx) : 0
     }
 
-    private func runLMHead(from hiddenOut: NDArray, rowIndex: Int) async throws -> Int32 {
-        guard let lmHeadFn, var lmInBuf = lmIn else {
+    private func runLMHead(decoder: DecoderSlot, from hiddenOut: NDArray, rowIndex: Int) async throws -> Int32 {
+        guard let lmHeadFn = decoder.lmHeadFn, var lmInBuf = decoder.lmIn else {
             throw MossASRError.missingEntrypoint("Decoder lm_head entrypoint is unavailable.")
         }
         Self.copyHiddenRow(from: hiddenOut, rowIndex: rowIndex, to: &lmInBuf, hiddenSize: hiddenSize)
-        lmIn = lmInBuf
+        decoder.lmIn = lmInBuf
         var outs = try await lmHeadFn.run(inputs: ["hidden_state": lmInBuf])
         guard let logits = outs.remove("logits")?.ndArray else {
             throw MossASRError.inferenceFailed("Decoder lm_head did not return logits.")

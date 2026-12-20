@@ -11,10 +11,12 @@ This is my personal port from Echo. It includes the `MossCoreAI` Swift library, 
 ## At a Glance
 
 - **Upstream Model**: [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`, Apache-2.0)
-- The 10 model files total **`903.2 MiB`** (`947,068,020` bytes).
+- **Bundle Size**: 10 model files totaling **`903.2 MiB`** (`947,068,020` bytes)
 - **Context Length**: **`2048` tokens** (about 55–60s per window, also exportable at `1024` / `4096`)
-- **Target Hardware**: 8 GB+ iPhone (iOS 27+) or Apple silicon Mac (macOS 27+). The streaming parser, sanitizer, tokenizer, and 80-mel frontend work standalone on **iOS 17+ / macOS 14+**
-- **Memory Footprint**: `~1.16 GiB` warm resident · `1,881 MiB` median active · `2,333 MiB` peak (`mmap` int8 embeddings `< 3 MiB` RAM)
+- **Target Hardware**: 8 GB+ iPhone (iOS 27+) or Apple silicon Mac (macOS 27+). The streaming parser, sanitizer, tokenizer, 80-mel frontend, and suffix anchor bridge work standalone on **iOS 17+ / macOS 14+**
+- **100%-ANE Fused Decode**: In-graph FP16 `causal_mask` + 28-layer `SafeFTZMaxAbsRMSNorm` + 6-bit single-row `lm_head` + two-stage FP16 argmax (`1187 × 128`) in one `mps.fullyPlacedOnANE` + `mps.noGPUActivity` region — halves per-token ANE dispatches, eliminates 304 KB logits readback + CPU argmax, and avoids iOS background CPU/GPU throttling
+- **Memory Footprint & Staggered Mode**: `~1.16 GiB` warm resident · `1,881 MiB` median active · `2,333 MiB` peak (`mmap` int8 embeddings `< 3 MiB` RAM). Enable **`staggeredComponents: true`** (`--staggered`) to keep only encoder or decoder loaded at a time, cutting peak RAM by **`~350–450 MiB`** with zero accuracy loss for iOS background execution
+- **Native Cross-Chunk Diarization**: Built-in **`MossSuffixAnchorBridge`** appends short trailing speaker anchors (`1.8s` gap + `≤2.5s` clips) inside the same 2048-token window so MOSS links `[S01]` / `[S02]` across chunks with zero timestamp shift and no external voiceprint model required
 - **Live iPhone 18 Pro ANE Speed**: **Avg `RTF = 0.122` (~8.2× realtime)** across 278 real recordings (110 min audio), **`261–358 ms`** warm cache reload
 - **Speech**: 50+ languages in the upstream model, multi-speaker diarization (`[S01]`, `[S02]`, …), overlapping timestamps (crosstalk), and 5-second numeric time anchors (`12.5 tok/s`)
 
@@ -112,7 +114,7 @@ cd moss-on-iphone
 
 The script downloads the [fused decoder bundle on Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/56236d410689ee5c99243761c491810ddee2f0e9/v1/moss-transcribe-diarize-0.9b) and checks the SHA-256 of the manifest and each file. To use the China mirror, prefix the command with `HF_ENDPOINT=https://hf-mirror.com`.
 
-To upgrade an existing bundle in place, update the Swift runtime first, then run `./scripts/download_model.sh /path/to/existing/bundle`. The script downloads only missing or changed files. When the CLI loads the fused decoder, its `[ready]` line shows `fused=true`.
+To upgrade an existing bundle in place, update the Swift runtime first, then run `./scripts/download_model.sh /path/to/existing/bundle`. The script downloads only missing or changed files. When the CLI loads the fused decoder, its `[ready]` line shows `fused=true`. Pass `--staggered` (or `MossLoadOptions(staggeredComponents: true)` in Swift) for low-memory / iOS background execution — it encodes all windows with only the audio encoder resident, releases the encoder (`308 MiB`), and then loads only the decoder (`~350–450 MiB` lower peak RAM, zero accuracy loss).
 
 ### 2. Transcribe a recording on Mac
 
@@ -166,7 +168,8 @@ targets: [
 
 #### Recommended iOS Production Integration Pattern
 1. Reuse an existing verified model directory where possible. Apps with a shared App Group can share the same weights. For a single app, download the model on demand into `URL.applicationSupportDirectory` and exclude it from backups.
-2. Keep one `MossCoreAIEngine` instance for sequential transcription. Pass `MossLoadOptions(allowCompile: false)` in background tasks and release the engine when idle.
+2. Keep one `MossCoreAIEngine` instance for sequential transcription. In iOS background tasks, pass `MossLoadOptions(allowCompile: false, staggeredComponents: true)` to avoid uncached compiles and drop peak RAM by `~350–450 MiB`, then release the engine when idle.
+3. For multi-chunk conversations, pass short (`1.5–2.5s`) non-overlapping clips of earlier speakers via `MossTranscribeOptions(speakerAnchors:reservedSpeakerIDs:)` so MOSS maintains consistent `[S01]` / `[S02]` IDs across chunks automatically.
 
 ```swift
 import Foundation
@@ -178,17 +181,30 @@ import MossCoreAI
 final class SpeechService {
     private var engine: MossCoreAIEngine?
 
-    func transcribe(fileURL: URL, modelDir: URL, inBackground: Bool = false) async throws -> MossTranscriptionResult {
+    func transcribe(
+        fileURL: URL,
+        modelDir: URL,
+        inBackground: Bool = false,
+        priorAnchors: [MossSpeakerAnchor] = [],
+        knownSpeakerIDs: Set<Int> = []
+    ) async throws -> MossTranscriptionResult {
         if engine == nil {
-            let loadOpts = MossLoadOptions(allowCompile: !inBackground)
+            let loadOpts = MossLoadOptions(
+                allowCompile: !inBackground,
+                staggeredComponents: inBackground
+            )
             engine = try await MossCoreAIEngine.load(from: modelDir, options: loadOpts) { stage in
                 print("[MOSS] \(stage)") // Drive first-run specialization progress UI
             }
         }
-        return try await engine!.transcribe(audioFileURL: fileURL)
+        let opts = MossTranscribeOptions(
+            speakerAnchors: priorAnchors,
+            reservedSpeakerIDs: knownSpeakerIDs
+        )
+        return try await engine!.transcribe(audioFileURL: fileURL, options: opts)
     }
 
-    /// Reclaims ~1.16 GiB resident ANE memory; next reload hits AIModelCache.default in ~260–360 ms.
+    /// Reclaims resident ANE memory; next reload hits AIModelCache.default in ~260–360 ms.
     func unloadWhenIdle() {
         engine = nil
     }
@@ -196,9 +212,9 @@ final class SpeechService {
 #endif
 ```
 
-### 4. Use the Streaming Parser & Guardrails Standalone (iOS 17+ / macOS 14+)
+### 4. Use the Streaming Parser, Suffix Anchor Bridge & Guardrails Standalone (iOS 17+ / macOS 14+)
 
-`MossTranscriptStreamParser`, `MossTranscriptAdapter`, `MossWhisperMel`, `MossTokenizer`, and `MossTextSanitizer` have **no `CoreAI` dependency** and work on iOS 17+ / macOS 14+:
+`MossTranscriptStreamParser`, `MossTranscriptAdapter`, `MossSuffixAnchorBridge`, `MossWhisperMel`, `MossTokenizer`, and `MossTextSanitizer` have **no `CoreAI` dependency** and work on iOS 17+ / macOS 14+:
 
 ```swift
 import MossCoreAI
@@ -277,7 +293,37 @@ This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic rang
   - `MossTextSanitizer.degenerateCycleTrimCount` detects repeating token cycles of period `1...24`.
   - `MossTranscriptAdapter.StreamingLoopGuard` stops repeated utterances (`≥ 4`), pure numeric anchor echoes (`≥ 3`), and dense empty-tag timestamp loops (`≥ 4` with `gap ≤ 1.0s`), while tolerating up to 7 sparse non-contiguous empty segments (e.g. occasional coughs) so later speech is not truncated.
   - `MossTranscriptAdapter.sanitizeSegments` strips Chinese/English acoustic event markers (`[笑声]`, `[Laughter]`, `[clear throat]`, `[coughs]`, `(cough)`), punctuation-only fragments, embedded numeric anchor echoes (`"2530"`), and rare standalone LLM refusal strings.
-- **Long Audio (`> 60.5s`) Cross-Window Speaker IDs**: Windows are split at quiet boundaries (`56s–60.5s` for `ctx = 2048`) with disjoint per-window speaker labels (`S01/S02` in Window 1, `S03/S04` in Window 2) so unrelated speakers never blindly merge. Use `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)` to extract clean single-speaker audio spans if you want to consolidate speakers across windows with an external voiceprint model (e.g. CAM++).
+- **Long Audio (`> 60.5s`) Cross-Window Speaker IDs**: Windows are split at quiet boundaries (`56s–60.5s` for `ctx = 2048`) with disjoint per-window speaker labels (`S01/S02` in Window 1, `S03/S04` in Window 2) so unrelated speakers never blindly merge. Use `MossSuffixAnchorBridge` (below) to link speakers natively across chunks, or `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)` to feed clean single-speaker audio spans into an external voiceprint model (e.g. CAM++).
+
+</details>
+
+<details>
+<summary><strong>4. 100%-ANE Fused Decode, Staggered Loading &amp; Why 6-bit Beats 4-bit</strong></summary>
+
+- **Why 100%-ANE Fused Decode Matters on iOS**: Legacy Core AI LLM exports run `extend` on ANE, copy hidden states back, run a separate `lm_head` call, read back `304 KB` of FP16 logits (`151,936` vocab), and scan argmax on CPU. During iOS background wakes or thermal throttling, CPU-side argmax and mask fills become a bottleneck. Fusing in-graph pure-FP16 `causal_mask`, active-slot selection, 6-bit single-row `lm_head`, and two-stage pure-FP16 `amax + where + amin` argmax (`1187 × 128`) into each `extend_2048_{8,16,64}` entrypoint keeps 100% of every decode step inside one ANE region (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`) returning just 4 bytes (`[best_block, best_inner]`) with bit-exact 28-layer parity.
+- **Why Staggered Loading (`--staggered`) Beats 4-bit Quantization for Tight Background RAM**:
+  - In controlled Mac A/B tests, 4-bit KMeans palettization shrank `decoder.aimodel` from `435.5 MiB` to `326.5 MiB` (`100%-ANE PASS`), but **dropped speaker switch `[S02]`** on English multi-speaker dialogue and misheard proper nouns (`Emil` → `Amiel`).
+  - Instead of sacrificing diarization accuracy, `MossLoadOptions(staggeredComponents: true)` exploits MOSS's strictly two-phase pipeline: encode all audio windows with only `audio_encoder.aimodel` (`308.2 MiB`) resident, immediately release it, and then load only `decoder.aimodel` (`435.5 MiB`). Peak RAM drops by **`~350–450 MiB`** while preserving full 6-bit accuracy.
+
+</details>
+
+<details>
+<summary><strong>5. Native Cross-Chunk Diarization: Suffix Audio Anchor Bridge (<code>MossSuffixAnchorBridge</code>)</strong></summary>
+
+Because MOSS speaker labels (`[S01]`, `[S02]`, …) are local to each window, consecutive 30–45s chunks often swap speaker IDs when the second speaker opens the next chunk.
+
+**How it works (`MossSuffixAnchorBridge`)**
+1. Take up to 3 clean, non-overlapping `1.4–2.5s` snippets of canonical speakers from prior chunks (extractable via `MossTranscriptAdapter.nonOverlappingSpeakerSpans(from:)`).
+2. Append them **after** the new audio inside MOSS's single `2048`-token window (`≤ 58.0s` total) with a **`1.8s` lead silence** and **`1.0s` inter-anchor silence**:
+   ```text
+   [ new_audio (0 .. D) ] + [ 1.8s silence ] + [ Anchor S01 (≤2.5s) ] + [ 1.0s silence ] + [ Anchor S02 (≤2.5s) ]
+   ```
+   Anchors are gently RMS-matched to `new_audio` (with 10 ms fade-in/out) so Whisper's chunk-wide log-mel dynamic range never crushes quieter anchors.
+3. After MOSS decodes the combined window, `MossSuffixAnchorBridge.resolve(...)` matches suffix segments to placed anchor intervals via exact 1-to-1 maximum-overlap bipartite assignment, strips all anchor segments, remaps matched content speakers directly to their canonical IDs, and assigns any brand-new speaker a fresh ID above `reservedSpeakerIDs`.
+
+**Why Suffix beats Prefix**
+- Prefix anchors with short gaps (`0.7s`) can merge into the start of `new_audio` when both belong to the same speaker, risking text loss or anchor-text leakage.
+- Trailing suffix anchors with a `1.8s` lead gap keep `new_audio` timestamps (`0 .. D`) **100% unshifted** and cleanly separate even worst-case same-speaker boundaries. Built-in guards automatically trigger a clean unanchored retry if any segment straddles the boundary or drops timestamps, and refuse to lock ambiguous labels if MOSS collapses two distinct anchors into one speaker.
 
 </details>
 
