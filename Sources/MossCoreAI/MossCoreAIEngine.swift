@@ -193,6 +193,7 @@ public struct MossBundleMetadata: Decodable, Sendable {
         public let vocab_size: Int?
         public let hidden_size: Int?
         public let eos_token_ids: [Int32]?
+        public let argmax_block_size: Int?
     }
 
     public struct ASRConfig: Decodable, Sendable {
@@ -221,12 +222,15 @@ public actor MossCoreAIEngine {
     public nonisolated let cacheHit: Bool
     /// Decoder context window length (`2048` by default, holding ~56–60s continuous audio per pass).
     public nonisolated let contextLength: Int
+    /// True when the loaded decoder fuses in-graph `causal_mask`, `lm_head`, and two-stage ANE FP16 argmax.
+    public nonisolated let isFusedDecode: Bool
 
     private let encoderModel: AIModel
     private let decoderModel: AIModel
     private let encFn: InferenceFunction
     private let extendFns: [Int: InferenceFunction]
-    private let lmHeadFn: InferenceFunction
+    private let lmHeadFn: InferenceFunction?
+    private let argmaxBlockSize: Int
     private let embedder: MossMappedEmbeddings
     private let tokenizer: MossTokenizer
     private let hiddenSize: Int
@@ -247,8 +251,9 @@ public actor MossCoreAIEngine {
     private var decX: NDArray
     private var decPos: NDArray
     private var decStep: NDArray
-    private var decMask: NDArray
-    private var lmIn: NDArray
+    private var decTargetPos: NDArray?
+    private var decMask: NDArray?
+    private var lmIn: NDArray?
     private var encMelBuf: NDArray
 
     private static let aneOptions = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
@@ -308,7 +313,7 @@ public actor MossCoreAIEngine {
         options: MossLoadOptions,
         component: String
     ) async throws -> (AIModel, Bool) {
-        if options.precompiled {
+        if options.precompiled || url.pathExtension.lowercased() == "aimodelc" {
             do {
                 let model = try await AIModel(contentsOf: url, options: aneOptions)
                 return (model, true)
@@ -361,6 +366,7 @@ public actor MossCoreAIEngine {
         self.tokensPerSecond = metadata.asr?.audio_tokens_per_second ?? 12.5
         self.markerEverySeconds = metadata.asr?.time_marker_every_seconds ?? 5
         self.enableTimeMarker = metadata.asr?.enable_time_marker ?? true
+        self.argmaxBlockSize = max(1, metadata.language.argmax_block_size ?? 128)
 
         let enc: InferenceFunction
         do {
@@ -381,32 +387,17 @@ public actor MossCoreAIEngine {
                 exts[q] = fn
             }
         }
-        let lmHead: InferenceFunction
-        do {
-            guard let loaded = try decoderModel.loadFunction(named: "lm_head") else {
-                throw MossASRError.missingEntrypoint("decoder.lm_head returned nil.")
-            }
-            lmHead = loaded
-        } catch let err as MossASRError {
-            throw err
-        } catch {
-            throw MossASRError.missingEntrypoint("decoder.lm_head: \(error.localizedDescription)")
-        }
-
         guard let ext8 = exts[8],
               case .ndArray(let kDesc) = ext8.descriptor.stateDescriptor(of: "key_cache"),
               case .ndArray(let vDesc) = ext8.descriptor.stateDescriptor(of: "value_cache"),
               case .ndArray(let xDesc8) = ext8.descriptor.inputDescriptor(of: "transformer_input"),
               case .ndArray(let posDesc8) = ext8.descriptor.inputDescriptor(of: "position_ids"),
               case .ndArray(let stepDesc8) = ext8.descriptor.inputDescriptor(of: "in_step"),
-              case .ndArray(let maskDesc8) = ext8.descriptor.inputDescriptor(of: "causal_mask"),
-              case .ndArray(let lmInDesc) = lmHead.descriptor.inputDescriptor(of: "hidden_state"),
               case .ndArray(let melDesc) = enc.descriptor.inputDescriptor(of: "mel_features") else {
             throw MossASRError.missingEntrypoint("Incomplete decoder/encoder tensor descriptors.")
         }
 
         self.extendFns = exts
-        self.lmHeadFn = lmHead
         self.kCache = NDArray(descriptor: kDesc)
         self.vCache = NDArray(descriptor: vDesc)
         self.kBytes = kDesc.minimumByteCount
@@ -414,9 +405,37 @@ public actor MossCoreAIEngine {
         self.decX = NDArray(descriptor: xDesc8)
         self.decPos = NDArray(descriptor: posDesc8)
         self.decStep = NDArray(descriptor: stepDesc8)
-        self.decMask = NDArray(descriptor: maskDesc8)
-        self.lmIn = NDArray(descriptor: lmInDesc)
         self.encMelBuf = NDArray(descriptor: melDesc)
+
+        if case .ndArray(let targetPosDesc8) = ext8.descriptor.inputDescriptor(of: "target_pos_f16"),
+           ext8.descriptor.outputDescriptor(of: "next_token_pair") != nil {
+            self.isFusedDecode = true
+            self.lmHeadFn = nil
+            self.decTargetPos = NDArray(descriptor: targetPosDesc8)
+            self.decMask = nil
+            self.lmIn = nil
+        } else {
+            let lmHead: InferenceFunction
+            do {
+                guard let loaded = try decoderModel.loadFunction(named: "lm_head") else {
+                    throw MossASRError.missingEntrypoint("decoder.lm_head returned nil.")
+                }
+                lmHead = loaded
+            } catch let err as MossASRError {
+                throw err
+            } catch {
+                throw MossASRError.missingEntrypoint("decoder.lm_head: \(error.localizedDescription)")
+            }
+            guard case .ndArray(let maskDesc8) = ext8.descriptor.inputDescriptor(of: "causal_mask"),
+                  case .ndArray(let lmInDesc) = lmHead.descriptor.inputDescriptor(of: "hidden_state") else {
+                throw MossASRError.missingEntrypoint("Incomplete legacy decoder causal_mask/lm_head descriptors.")
+            }
+            self.isFusedDecode = false
+            self.lmHeadFn = lmHead
+            self.decTargetPos = nil
+            self.decMask = NDArray(descriptor: maskDesc8)
+            self.lmIn = NDArray(descriptor: lmInDesc)
+        }
     }
 
     /// Convenience entrypoint: loads & resamples an audio file to 16 kHz mono Float32 PCM, then transcribes.
@@ -611,6 +630,7 @@ public actor MossCoreAIEngine {
         var offset = 0
         var lastHidden: NDArray?
         var lastRow = 0
+        var firstFusedTok: Int32?
 
         while offset < L {
             try Task.checkCancellation()
@@ -624,8 +644,7 @@ public actor MossCoreAIEngine {
 
             guard case .ndArray(let xDesc) = fn.descriptor.inputDescriptor(of: "transformer_input"),
                   case .ndArray(let posDesc) = fn.descriptor.inputDescriptor(of: "position_ids"),
-                  case .ndArray(let stepDesc) = fn.descriptor.inputDescriptor(of: "in_step"),
-                  case .ndArray(let maskDesc) = fn.descriptor.inputDescriptor(of: "causal_mask") else {
+                  case .ndArray(let stepDesc) = fn.descriptor.inputDescriptor(of: "in_step") else {
                 throw MossASRError.missingEntrypoint("Invalid extend_\(contextLength)_\(q) descriptors.")
             }
 
@@ -655,30 +674,66 @@ public actor MossCoreAIEngine {
             stepArr.mutableView(as: Int32.self).withUnsafeMutablePointer { dst, _, _ in
                 dst[0] = Int32(offset)
             }
-            var maskArr = NDArray(descriptor: maskDesc)
-            fillMask(&maskArr, alignedStep: offset, validQ: take)
 
             var states = InferenceFunction.MutableViews()
             states.insert(&kCache, for: "key_cache")
             states.insert(&vCache, for: "value_cache")
-            var outs = try await fn.run(
-                inputs: [
-                    "transformer_input": xArr,
-                    "position_ids": posArr,
-                    "in_step": stepArr,
-                    "causal_mask": maskArr,
-                ],
-                states: consume states
-            )
-            offset += take
-            if offset == L {
-                lastHidden = outs.remove("hidden_states")?.ndArray
-                lastRow = take - 1
+
+            if isFusedDecode {
+                guard case .ndArray(let targetPosDesc) = fn.descriptor.inputDescriptor(of: "target_pos_f16") else {
+                    throw MossASRError.missingEntrypoint("Missing target_pos_f16 descriptor on extend_\(contextLength)_\(q).")
+                }
+                var targetPosArr = NDArray(descriptor: targetPosDesc)
+                targetPosArr.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, _ in
+                    dst[0] = Float16(offset + take - 1)
+                }
+                var outs = try await fn.run(
+                    inputs: [
+                        "transformer_input": xArr,
+                        "position_ids": posArr,
+                        "in_step": stepArr,
+                        "target_pos_f16": targetPosArr,
+                    ],
+                    states: consume states
+                )
+                offset += take
+                if offset == L {
+                    guard let pair = outs.remove("next_token_pair")?.ndArray else {
+                        throw MossASRError.inferenceFailed("Fused decoder did not return next_token_pair.")
+                    }
+                    firstFusedTok = decodeTokenPair(pair)
+                }
+            } else {
+                guard case .ndArray(let maskDesc) = fn.descriptor.inputDescriptor(of: "causal_mask") else {
+                    throw MossASRError.missingEntrypoint("Invalid extend_\(contextLength)_\(q) causal_mask descriptor.")
+                }
+                var maskArr = NDArray(descriptor: maskDesc)
+                fillMask(&maskArr, alignedStep: offset, validQ: take)
+                var outs = try await fn.run(
+                    inputs: [
+                        "transformer_input": xArr,
+                        "position_ids": posArr,
+                        "in_step": stepArr,
+                        "causal_mask": maskArr,
+                    ],
+                    states: consume states
+                )
+                offset += take
+                if offset == L {
+                    lastHidden = outs.remove("hidden_states")?.ndArray
+                    lastRow = take - 1
+                }
             }
         }
 
-        guard let firstHidden = lastHidden else { return [] }
-        var nextTok = try await runLMHead(from: firstHidden, rowIndex: lastRow)
+        var nextTok: Int32
+        if isFusedDecode {
+            guard let tok = firstFusedTok else { return [] }
+            nextTok = tok
+        } else {
+            guard let firstHidden = lastHidden else { return [] }
+            nextTok = try await runLMHead(from: firstHidden, rowIndex: lastRow)
+        }
 
         // Seed the 8-token aligned decode window with any partial tail from prompt prefill.
         var decCacheWindow = [Float16](repeating: 0, count: 8 * hiddenSize)
@@ -701,6 +756,8 @@ public actor MossCoreAIEngine {
         var genTokens = [Int32]()
         genTokens.reserveCapacity(min(256, maxNewTokens))
         var curPos = L
+        var decMaskAligned = -1
+        var decMaskValidQ = 0
 
         while !eosTokenIDs.contains(nextTok) && genTokens.count < maxNewTokens && curPos < contextLength - 1 {
             try Task.checkCancellation()
@@ -736,24 +793,54 @@ public actor MossCoreAIEngine {
                 window: decCacheWindow, validQ: validQ,
                 aligned: aligned, hiddenSize: hiddenSize, contextLength: contextLength
             )
-            fillMask(&decMask, alignedStep: aligned, validQ: validQ)
 
             var states = InferenceFunction.MutableViews()
             states.insert(&kCache, for: "key_cache")
             states.insert(&vCache, for: "value_cache")
-            var outs = try await ext8.run(
-                inputs: [
-                    "transformer_input": decX,
-                    "position_ids": decPos,
-                    "in_step": decStep,
-                    "causal_mask": decMask,
-                ],
-                states: consume states
-            )
-            guard let hOut = outs.remove("hidden_states")?.ndArray else {
-                throw MossASRError.inferenceFailed("Decoder did not return hidden_states.")
+
+            if isFusedDecode, var targetPosBuf = decTargetPos {
+                targetPosBuf.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, _ in
+                    dst[0] = Float16(curPos)
+                }
+                decTargetPos = targetPosBuf
+                var outs = try await ext8.run(
+                    inputs: [
+                        "transformer_input": decX,
+                        "position_ids": decPos,
+                        "in_step": decStep,
+                        "target_pos_f16": targetPosBuf,
+                    ],
+                    states: consume states
+                )
+                guard let pair = outs.remove("next_token_pair")?.ndArray else {
+                    throw MossASRError.inferenceFailed("Fused decoder did not return next_token_pair.")
+                }
+                nextTok = decodeTokenPair(pair)
+            } else if var maskBuf = decMask {
+                if decMaskAligned == aligned && decMaskValidQ == slot {
+                    unmaskDecodeColumn(&maskBuf, query: slot, alignedStep: aligned)
+                } else {
+                    fillMask(&maskBuf, alignedStep: aligned, validQ: validQ)
+                }
+                decMask = maskBuf
+                decMaskAligned = aligned
+                decMaskValidQ = validQ
+                var outs = try await ext8.run(
+                    inputs: [
+                        "transformer_input": decX,
+                        "position_ids": decPos,
+                        "in_step": decStep,
+                        "causal_mask": maskBuf,
+                    ],
+                    states: consume states
+                )
+                guard let hOut = outs.remove("hidden_states")?.ndArray else {
+                    throw MossASRError.inferenceFailed("Decoder did not return hidden_states.")
+                }
+                nextTok = try await runLMHead(from: hOut, rowIndex: slot)
+            } else {
+                throw MossASRError.inferenceFailed("Decoder buffer state is invalid.")
             }
-            nextTok = try await runLMHead(from: hOut, rowIndex: slot)
             curPos += 1
         }
 
@@ -894,24 +981,85 @@ public actor MossCoreAIEngine {
         }
     }
 
+    private func unmaskDecodeColumn(_ mask: inout NDArray, query: Int, alignedStep: Int) {
+        mask.mutableView(as: Float16.self).withUnsafeMutablePointer { ptr, shape, strides in
+            let zero = Float16(0.0)
+            let s1 = strides[1]
+            let qOff = query &* strides[3]
+            let upper = min(alignedStep + query, shape[1] - 1)
+            for k in 0...upper {
+                ptr[k &* s1 &+ qOff] = zero
+            }
+        }
+    }
+
+    private func decodeTokenPair(_ pair: NDArray) -> Int32 {
+        var block = 0
+        var inner = 0
+        pair.view(as: Float16.self).withUnsafePointer { ptr, _, strides in
+            let s1 = strides.count > 1 ? strides[1] : 1
+            block = Int(Float(ptr[0]).rounded())
+            inner = Int(Float(ptr[s1]).rounded())
+        }
+        let maxBlocks = (vocabSize + argmaxBlockSize - 1) / argmaxBlockSize
+        guard block >= 0, block < maxBlocks, inner >= 0, inner < argmaxBlockSize else { return 0 }
+        let idx = block * argmaxBlockSize + inner
+        return idx < vocabSize ? Int32(idx) : 0
+    }
+
     private func runLMHead(from hiddenOut: NDArray, rowIndex: Int) async throws -> Int32 {
-        Self.copyHiddenRow(from: hiddenOut, rowIndex: rowIndex, to: &lmIn, hiddenSize: hiddenSize)
-        var outs = try await lmHeadFn.run(inputs: ["hidden_state": lmIn])
+        guard let lmHeadFn, var lmInBuf = lmIn else {
+            throw MossASRError.missingEntrypoint("Decoder lm_head entrypoint is unavailable.")
+        }
+        Self.copyHiddenRow(from: hiddenOut, rowIndex: rowIndex, to: &lmInBuf, hiddenSize: hiddenSize)
+        lmIn = lmInBuf
+        var outs = try await lmHeadFn.run(inputs: ["hidden_state": lmInBuf])
         guard let logits = outs.remove("logits")?.ndArray else {
             throw MossASRError.inferenceFailed("Decoder lm_head did not return logits.")
         }
         var bestIdx: Int32 = 0
-        var bestVal: Float = -.infinity
         logits.view(as: Float16.self).withUnsafePointer { ptr, _, strides in
             let s = strides[1]
-            if s == 1 {
-                for i in 0..<vocabSize {
-                    let v = Float(ptr[i])
-                    if v > bestVal { bestVal = v; bestIdx = Int32(i) }
+            if s == 1 && vocabSize >= 8 {
+                let vecCount = vocabSize & ~7
+                let raw = UnsafeRawPointer(ptr)
+                var bestVec = SIMD8<Float16>(repeating: -.infinity)
+                var i = 0
+                while i < vecCount {
+                    let v = raw.loadUnaligned(fromByteOffset: i &* 2, as: SIMD8<Float16>.self)
+                    bestVec.replace(with: v, where: v .> bestVec)
+                    i &+= 8
+                }
+                var bestVal = bestVec.max()
+                while i < vocabSize {
+                    let v = ptr[i]
+                    if v > bestVal { bestVal = v }
+                    i &+= 1
+                }
+                guard bestVal > -.infinity else { return }
+                let target = SIMD8<Float16>(repeating: bestVal)
+                var j = 0
+                while j < vecCount {
+                    let v = raw.loadUnaligned(fromByteOffset: j &* 2, as: SIMD8<Float16>.self)
+                    if any(v .== target) {
+                        for lane in 0..<8 where v[lane] == bestVal {
+                            bestIdx = Int32(j &+ lane)
+                            return
+                        }
+                    }
+                    j &+= 8
+                }
+                while j < vocabSize {
+                    if ptr[j] == bestVal {
+                        bestIdx = Int32(j)
+                        return
+                    }
+                    j &+= 1
                 }
             } else {
+                var bestVal: Float16 = -.infinity
                 for i in 0..<vocabSize {
-                    let v = Float(ptr[i &* s])
+                    let v = ptr[i &* s]
                     if v > bestVal { bestVal = v; bestIdx = Int32(i) }
                 }
             }

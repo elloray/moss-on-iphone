@@ -47,7 +47,7 @@ struct MossCLI {
             }
             let loadDur = loadT0.duration(to: .now)
             let loadMs = Int(loadDur.components.seconds * 1000) + Int(loadDur.components.attoseconds / 1_000_000_000_000_000)
-            fputs("[ready] cacheHit=\(engine.cacheHit) loadMs=\(loadMs) ctx=\(engine.contextLength)\n", stderr)
+            fputs("[ready] cacheHit=\(engine.cacheHit) fused=\(engine.isFusedDecode) loadMs=\(loadMs) ctx=\(engine.contextLength)\n", stderr)
 
             let options = MossTranscribeOptions(preferChinesePrompt: !englishPrompt)
             for path in audioPaths {

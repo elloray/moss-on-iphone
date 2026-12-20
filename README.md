@@ -45,7 +45,7 @@ Converted using Apple's pinned [`apple/coreai-models`](https://github.com/apple/
    - Standard **80-bin Whisper log-mel frontend** (`16 kHz`, `n_fft = 400`, `hop_length = 160`, Slaney mel scale, periodic Hann window, reflect padding; right-pad raw PCM to `480,000` samples *before* STFT & Whisper log10 normalization). Valid output tokens per chunk: `((num_samples - 1) // 1280) + 1`.
 2. **`decoder.aimodel` (`435.5 MiB`, 6-bit Grouped KMeans Palettization)**:
    - 28-layer `Qwen3-0.6B` transformer backbone (`hidden = 1024`, GQA 16Q / 8KV, `ctx = 2048`) with FP16-FTZ-safe `SafeFTZMaxAbsRMSNorm`.
-   - **Decoupled single-row `lm_head`**: 4 ANE entrypoints (`extend_2048_8`, `extend_2048_16`, `extend_2048_64`, plus single-token `lm_head: [1, 1024, 1, 1] -> [1, 151936, 1, 1]` 6-bit `Conv2d`), avoiding Core AI int8 tied-embedding compiler issues and keeping decode memory minimal.
+   - **Fused single-call 100%-ANE decode (`extend_2048_8`, `extend_2048_16`, `extend_2048_64`)**: Fuses in-graph pure-FP16 `causal_mask`, 28-layer backbone + stateful `interleave=8` KV cache, active-slot selection, 6-bit single-row `lm_head` (`Conv2d 1024 -> 151936`), and exact pure-FP16 two-stage `amax + where + amin` argmax (`1187 × 128`) into one `mps.fullyPlacedOnANE` + `mps.noGPUActivity` ANE region returning a 4-byte `[best_block, best_inner]` FP16 pair (Swift runtime auto-detects and stays 100% backward-compatible with legacy decoupled `extend` + `lm_head` bundles).
 3. **`embed_tokens.safetensors` (`148.7 MiB`, per-row symmetric int8 + FP16 scale)**:
    - Zero-copy `mmap` lookup on CPU (`< 3 MiB` resident RAM).
 4. **`tokenizer/` (`10.9 MiB`)**:
@@ -225,7 +225,7 @@ let tail = parser.finish(fallbackEndTime: audioDuration)
 | Warm ANE Cache Reload (`AIModelCache.default`) | **`261–358 ms`**, warm resident `~1.16 GiB`, active median `1,881 MiB` (peak `2,333 MiB`) |
 | `audio_encoder.aimodel` on iPhone 18 Pro ANE vs CPU | `212–324 ms` / 30s chunk, **`cosine similarity = 0.9988`** |
 | `audio_encoder.h19p.aimodelc` (`coreai-build`, iOS 27.3 ANE) | **PASS** — `148` `UInt8` LUT `conv2d` ops (`310.6M` weights) |
-| `decoder.h19p.aimodelc` (`coreai-build`, iOS 27.3 ANE) | **PASS** — `589` `UInt6` LUT `conv2d` ops (`596.0M` weights), 4 entrypoints, `SafeFTZMaxAbsRMSNorm` |
+| `decoder.h19p.aimodelc` (`coreai-build`, iOS 27.3 ANE) | **PASS** — `591` `UInt6` LUT `conv2d` ops (`596.0M` weights), 3 fused 100%-ANE entrypoints (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`), `SafeFTZMaxAbsRMSNorm` |
 | Swift 80-mel frontend & tokenizer parity | `maxAbsErr = 0.000381` (within Float16 ULP), `482/482` exact prompt token match vs HF `MossTranscribeDiarizeProcessor` |
 
 ---

@@ -45,7 +45,7 @@
    - 标准 **80-bin Whisper log-mel 前端**（`16 kHz`、`n_fft = 400`、`hop_length = 160`、Slaney mel、周期 Hann 窗、镜像填充；需**先**把原始 PCM 右补零到 `480,000` 采样再算 STFT 与 log10 归一化）。每块有效 token 数为 `((num_samples - 1) // 1280) + 1`。
 2. **`decoder.aimodel`（`435.5 MiB`，6-bit 分组 KMeans 调色板量化）**：
    - 28 层 `Qwen3-0.6B` Transformer 主干（`hidden = 1024`，GQA 16Q / 8KV，`ctx = 2048`），内置抗 ANE FP16-FTZ 的 `SafeFTZMaxAbsRMSNorm`。
-   - **解耦单行 `lm_head`**：4 个 ANE 入口（`extend_2048_8`、`extend_2048_16`、`extend_2048_64` 与单 token `lm_head: [1, 1024, 1, 1] -> [1, 151936, 1, 1]` 6-bit `Conv2d`），避开 Core AI int8 绑定词表编译器限制并降低解码显存开销。
+   - **单次 100%-ANE 融合解码（`extend_2048_8`、`extend_2048_16`、`extend_2048_64`）**：将图内纯 FP16 `causal_mask`、28 层 backbone + `interleave=8` KV Cache、活跃槽位切片、6-bit 单行 `lm_head`（`Conv2d 1024 -> 151936`）以及纯 FP16 两级 `amax + where + amin` 精确 argmax（`1187 × 128`）全部融进同一个 `mps.fullyPlacedOnANE` + `mps.noGPUActivity` ANE 区域，仅输出 4 字节 `[best_block, best_inner]` FP16 对——每 token ANE 提交次数直接减半，彻底消除外部 mask 写入、304 KB logits 回传与 CPU 15 万维 argmax（Swift 推理端自动识别，同时向下兼容旧版解耦 `extend + lm_head` 模型包）。
 3. **`embed_tokens.safetensors`（`148.7 MiB`，按行对称 int8 + FP16 scale）**：
    - CPU 侧零拷贝 `mmap` 按需查表（常驻内存 `< 3 MiB`）。
 4. **`tokenizer/`（`10.9 MiB`）**：
@@ -221,7 +221,7 @@ let tail = parser.finish(fallbackEndTime: audioDuration)
 | 缓存热加载（`AIModelCache.default`） | **`261–358 ms`**，常驻 `~1.16 GiB`，活跃中位 `1,881 MiB`（峰值 `2,333 MiB`） |
 | `audio_encoder.aimodel`（iPhone 18 Pro ANE vs CPU） | `212–324 ms` / 30s 块，**余弦相似度 `0.9988`** |
 | `audio_encoder.h19p.aimodelc`（`coreai-build` 离线校验） | **PASS** — `148` 个 `UInt8` LUT `conv2d` 算子（`310.6M` 权重） |
-| `decoder.h19p.aimodelc`（`coreai-build` 离线校验） | **PASS** — `589` 个 `UInt6` LUT `conv2d` 算子（`596.0M` 权重），4 入口，含 `SafeFTZMaxAbsRMSNorm` |
+| `decoder.h19p.aimodelc`（`coreai-build` 离线校验） | **PASS** — `591` 个 `UInt6` LUT `conv2d` 算子（`596.0M` 权重），3 个 100%-ANE 融合入口（`mps.fullyPlacedOnANE` + `mps.noGPUActivity`），含 `SafeFTZMaxAbsRMSNorm` |
 | Swift 80-mel 前端与分词器对齐 | `maxAbsErr = 0.000381`（Float16 ULP 以内），Prompt 逐 token 与 HF `MossTranscribeDiarizeProcessor` `482/482` 完全一致 |
 
 ---

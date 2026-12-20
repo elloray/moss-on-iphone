@@ -3,7 +3,7 @@
 
 Produces a self-contained Core AI model bundle directory containing:
   - audio_encoder.aimodel    (30s Whisper-Medium + 4x time-merge + VQAdaptor in BC1S, KMeans palettized)
-  - decoder.aimodel          (decoupled 6-bit KMeans Qwen3-0.6B backbone + single-row 6-bit lm_head)
+  - decoder.aimodel          (fused 6-bit KMeans Qwen3-0.6B backbone + in-graph causal_mask + single-row lm_head + 2-stage ANE FP16 argmax)
   - embed_tokens.safetensors (per-row symmetric int8 + fp16 scale embedding table, mmap'd on CPU)
   - tokenizer/{tokenizer.json,tokenizer_config.json}
   - metadata.json
@@ -425,6 +425,90 @@ def export_decoder_and_embeddings(
         def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
             return self.lm_head(hidden_state)
 
+    class FusedMossQwen3DecoderForiOS(nn.Module):
+        """100% ANE-placed fused decode/prefill graph (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`).
+
+        Eliminates external 32 KB `causal_mask` writes, per-token `lm_head` second ANE dispatch,
+        304 KB logits readback, and 151,936-element CPU argmax by computing:
+          1. In-graph FP16 causal mask from `position_ids` and `target_pos_f16` (exact integers <= 2048).
+          2. 28-layer palettized Qwen3 backbone with stateful `interleave=8` KV cache.
+          3. Pure-FP16 active-slot row selection (`pos_f16 == target_pos_f16`).
+          4. Palettized single-row `lm_head` Conv2d.
+          5. Pure-FP16 two-stage `amax + where + amin` exact first-occurrence argmax over `num_blocks x 128`
+             returning `[best_block, best_inner]` as a 4-byte `Float16[1, 2, 1, 1]` tensor.
+        """
+        ARGMAX_BLOCK_SIZE = 128
+
+        def __init__(
+            self,
+            backbone: nn.Module,
+            lm_head_mod: nn.Module,
+            max_ctx: int,
+            vocab_size: int,
+        ) -> None:
+            super().__init__()
+            assert max_ctx <= 2048, "FP16 exact integer causal mask requires max_ctx <= 2048"
+            assert vocab_size % self.ARGMAX_BLOCK_SIZE == 0, f"vocab_size {vocab_size} must be divisible by {self.ARGMAX_BLOCK_SIZE}"
+            num_blocks = vocab_size // self.ARGMAX_BLOCK_SIZE
+            assert num_blocks <= 2048, f"num_blocks {num_blocks} exceeds FP16 exact integer limit 2048"
+            self.backbone = backbone
+            self.lm_head_mod = lm_head_mod
+            self.num_blocks = num_blocks
+            self.register_buffer(
+                "k_f16",
+                torch.arange(max_ctx, dtype=torch.float16).view(1, max_ctx, 1, 1),
+                persistent=False,
+            )
+            self.register_buffer(
+                "block_idx_f16",
+                torch.arange(num_blocks, dtype=torch.float16).view(1, num_blocks, 1, 1),
+                persistent=False,
+            )
+            self.register_buffer(
+                "inner_idx_f16",
+                torch.arange(self.ARGMAX_BLOCK_SIZE, dtype=torch.float16).view(1, 1, 1, self.ARGMAX_BLOCK_SIZE),
+                persistent=False,
+            )
+
+        def forward(
+            self,
+            transformer_input: torch.Tensor,
+            position_ids: torch.Tensor,
+            in_step: torch.Tensor,
+            target_pos_f16: torch.Tensor,
+            key_cache: torch.Tensor,
+            value_cache: torch.Tensor,
+        ) -> torch.Tensor:
+            pos_f16 = position_ids.to(torch.float16)
+            q_pos = pos_f16.unsqueeze(1).unsqueeze(2)
+            allowed = (self.k_f16 <= q_pos) & (q_pos <= target_pos_f16)
+            causal_mask = torch.where(
+                allowed,
+                torch.zeros((), dtype=torch.float16),
+                torch.full((), -40000.0, dtype=torch.float16),
+            )
+            hidden = self.backbone(
+                transformer_input,
+                position_ids,
+                in_step,
+                causal_mask,
+                key_cache,
+                value_cache,
+            )
+            slot_mask = (pos_f16 == target_pos_f16.view(1, 1)).to(torch.float16).unsqueeze(2).unsqueeze(3)
+            selected = (hidden * slot_mask).sum(dim=1, keepdim=True).permute(0, 3, 1, 2)
+            logits = self.lm_head_mod(selected)
+
+            grid = logits.view(1, self.num_blocks, 1, self.ARGMAX_BLOCK_SIZE)
+            block_max = grid.amax(dim=3, keepdim=True)
+            global_max = block_max.amax(dim=1, keepdim=True)
+            sentinel = torch.full((), 2048.0, dtype=torch.float16)
+            best_block = torch.where(block_max == global_max, self.block_idx_f16, sentinel).amin(dim=1, keepdim=True)
+            block_one_hot = (self.block_idx_f16 == best_block).to(torch.float16)
+            best_row = (grid * block_one_hot).sum(dim=1, keepdim=True)
+            best_inner = torch.where(best_row == global_max, self.inner_idx_f16, sentinel).amin(dim=3, keepdim=True)
+            return torch.cat([best_block, best_inner], dim=1)
+
     t0 = time.perf_counter()
     raw_cfg = json.loads((hf_dir / "config.json").read_text())
     tc = raw_cfg["text_config"]
@@ -540,60 +624,104 @@ def export_decoder_and_embeddings(
     lm_prep = lm_pal.prepare(example_inputs=(lm_ref,), num_workers=1)
     lm_head_mod = lm_pal.finalize(lm_prep, backend=ExportBackend.CoreAI).eval()
 
-    # 5. Convert both entrypoints into one Core AI decoder.aimodel
+    # 5. Export into one Core AI decoder.aimodel
+    # For max_ctx <= 2048 (default), fuse in-graph FP16 causal_mask + backbone + slot selection +
+    # single-row lm_head + two-stage FP16 ANE argmax into a single 100%-ANE `extend` entrypoint.
+    use_fused_decode = max_ctx <= 2048 and cfg.vocab_size % FusedMossQwen3DecoderForiOS.ARGMAX_BLOCK_SIZE == 0
     decomp_table = torch.export.default_decompositions()
     decomp_table.pop(torch.ops.aten.silu.default)
     decomp_table.pop(torch.ops.aten.silu.out)
     seq_len_dim = torch.export.Dim("seq_len", max=max_ctx)
-    with torch.no_grad():
-        ext_prog = torch.export.export(
-            backbone,
-            args=(),
-            kwargs={
-                "transformer_input": ref_x,
-                "position_ids": ref_pos,
-                "in_step": ref_step,
-                "causal_mask": ref_mask,
-                "key_cache": ref_k,
-                "value_cache": ref_v,
-            },
-            dynamic_shapes={
-                "transformer_input": {1: seq_len_dim},
-                "position_ids": {1: seq_len_dim},
-                "in_step": None,
-                "causal_mask": {3: seq_len_dim},
-                "key_cache": None,
-                "value_cache": None,
-            },
-        ).run_decompositions(decomp_table)
-        remove_functionalization(ext_prog)
-
-        lm_prog = torch.export.export(
-            lm_head_mod, args=(), kwargs={"hidden_state": lm_ref}, dynamic_shapes=None
-        ).run_decompositions(decomp_table)
-        remove_functionalization(lm_prog)
-
     converter = TorchConverter(mode=TorchConverter.Mode.RELEASE)
     register_custom_torch_lowering(converter)
-    converter.add_exported_program(
-        ext_prog,
-        input_names=[
-            TRANSFORMER_INPUT_NAME,
-            POSITION_IDS_INPUT_NAME,
-            IN_STEP_INPUT_NAME,
-            CAUSAL_MASK_INPUT_NAME,
-        ],
-        state_names=[KEY_CACHE_INPUT_NAME, VALUE_CACHE_INPUT_NAME],
-        output_names=["hidden_states"],
-        entrypoint_name="extend",
-    )
-    converter.add_exported_program(
-        lm_prog,
-        input_names=["hidden_state"],
-        state_names=[],
-        output_names=["logits"],
-        entrypoint_name="lm_head",
-    )
+
+    if use_fused_decode:
+        fused_decoder = FusedMossQwen3DecoderForiOS(backbone, lm_head_mod, max_ctx, cfg.vocab_size).to(torch.float16).eval()
+        ref_target_pos = torch.zeros(1, 1, 1, 1, dtype=torch.float16)
+        with torch.no_grad():
+            fused_prog = torch.export.export(
+                fused_decoder,
+                args=(),
+                kwargs={
+                    "transformer_input": ref_x,
+                    "position_ids": ref_pos,
+                    "in_step": ref_step,
+                    "target_pos_f16": ref_target_pos,
+                    "key_cache": ref_k,
+                    "value_cache": ref_v,
+                },
+                dynamic_shapes={
+                    "transformer_input": {1: seq_len_dim},
+                    "position_ids": {1: seq_len_dim},
+                    "in_step": None,
+                    "target_pos_f16": None,
+                    "key_cache": None,
+                    "value_cache": None,
+                },
+            ).run_decompositions(decomp_table)
+            remove_functionalization(fused_prog)
+
+        converter.add_exported_program(
+            fused_prog,
+            input_names=[
+                TRANSFORMER_INPUT_NAME,
+                POSITION_IDS_INPUT_NAME,
+                IN_STEP_INPUT_NAME,
+                "target_pos_f16",
+            ],
+            state_names=[KEY_CACHE_INPUT_NAME, VALUE_CACHE_INPUT_NAME],
+            output_names=["next_token_pair"],
+            entrypoint_name="extend",
+        )
+    else:
+        with torch.no_grad():
+            ext_prog = torch.export.export(
+                backbone,
+                args=(),
+                kwargs={
+                    "transformer_input": ref_x,
+                    "position_ids": ref_pos,
+                    "in_step": ref_step,
+                    "causal_mask": ref_mask,
+                    "key_cache": ref_k,
+                    "value_cache": ref_v,
+                },
+                dynamic_shapes={
+                    "transformer_input": {1: seq_len_dim},
+                    "position_ids": {1: seq_len_dim},
+                    "in_step": None,
+                    "causal_mask": {3: seq_len_dim},
+                    "key_cache": None,
+                    "value_cache": None,
+                },
+            ).run_decompositions(decomp_table)
+            remove_functionalization(ext_prog)
+
+            lm_prog = torch.export.export(
+                lm_head_mod, args=(), kwargs={"hidden_state": lm_ref}, dynamic_shapes=None
+            ).run_decompositions(decomp_table)
+            remove_functionalization(lm_prog)
+
+        converter.add_exported_program(
+            ext_prog,
+            input_names=[
+                TRANSFORMER_INPUT_NAME,
+                POSITION_IDS_INPUT_NAME,
+                IN_STEP_INPUT_NAME,
+                CAUSAL_MASK_INPUT_NAME,
+            ],
+            state_names=[KEY_CACHE_INPUT_NAME, VALUE_CACHE_INPUT_NAME],
+            output_names=["hidden_states"],
+            entrypoint_name="extend",
+        )
+        converter.add_exported_program(
+            lm_prog,
+            input_names=["hidden_state"],
+            state_names=[],
+            output_names=["logits"],
+            entrypoint_name="lm_head",
+        )
+
     coreai_program: AIProgram = converter.to_coreai()
     cache_constraint = HardwareConstraints(
         AllocationType.IOSurface,
@@ -611,20 +739,23 @@ def export_decoder_and_embeddings(
     )
     static_shapes = {}
     for q_len in (8, 16, 64):
-        static_shapes[f'"{max_ctx}_{q_len}"'] = {
+        entry_shapes = {
             TRANSFORMER_INPUT_NAME: (1, q_len, 1, hidden),
             POSITION_IDS_INPUT_NAME: (1, q_len),
-            CAUSAL_MASK_INPUT_NAME: (1, max_ctx, 1, q_len),
             KEY_CACHE_INPUT_NAME: (cfg.num_hidden_layers, 1, kv_dim, 1, max_ctx),
             VALUE_CACHE_INPUT_NAME: (cfg.num_hidden_layers, 1, kv_dim, 1, max_ctx),
         }
+        if not use_fused_decode:
+            entry_shapes[CAUSAL_MASK_INPUT_NAME] = (1, max_ctx, 1, q_len)
+        static_shapes[f'"{max_ctx}_{q_len}"'] = entry_shapes
     coreai_program.set_static_shape_config("extend", static_shapes)
 
     dest = out_dir / "decoder.aimodel"
     if dest.exists():
         shutil.rmtree(dest)
     coreai_program.save_asset(dest)
-    print(f"Saved decoder.aimodel ({dir_size_mb(dest):.1f} MiB) in {time.perf_counter() - t0:.1f}s", flush=True)
+    mode_tag = "fused ANE decode (causal_mask + lm_head + argmax)" if use_fused_decode else "decoupled extend + lm_head"
+    print(f"Saved decoder.aimodel [{mode_tag}] ({dir_size_mb(dest):.1f} MiB) in {time.perf_counter() - t0:.1f}s", flush=True)
     return raw_cfg
 
 
@@ -721,6 +852,8 @@ def main() -> None:
             "vocab_size": int(text_cfg["vocab_size"]),
             "hidden_size": int(text_cfg["hidden_size"]),
             "eos_token_ids": [151643, 151645],
+            "fused_decode": bool(args.context <= 2048 and int(text_cfg["vocab_size"]) % 128 == 0),
+            "argmax_block_size": 128,
         },
         "asr": {
             "sample_rate": 16000,
