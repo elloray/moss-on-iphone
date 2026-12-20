@@ -4,7 +4,9 @@
 
 我想直接在 iPhone 上把 Apple Watch 录下的对话整理成文字，能看出**谁在什么时候说了什么**，录音也不用上传。于是我把 [MOSS-Transcribe-Diarize 0.9B](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 移植到了 Apple Neural Engine 上。
 
-这是我在 Echo 里用的个人移植版。仓库提供 Swift 库 `MossCoreAI`、macOS 命令行工具 `moss-cli` 和模型导出脚本。下载一次 **903.2 MiB** 的模型后，iPhone 和 Apple 芯片 Mac 都能用 Core AI 离线转写、区分说话人并保留插话时重叠的时间戳。
+这是我在 Echo 里实际落地的端侧工程版，不只是简单把上游权重转成 Core AI 格式。为了让 0.9B 多人分离模型能在 iPhone 前后台长期稳定运行，这个仓库还做了几项关键的增量工程：修复 Apple ANE 的 FP16 下溢归零问题（`SafeFTZMaxAbsRMSNorm`）、将 `causal_mask` / 6-bit `lm_head` / 两级纯 FP16 argmax 全链路融进单一 100%-ANE 计算图以规避 iOS 后台限频、加入编解码错峰加载（`--staggered`，峰值内存立省约 350–450 MiB 且零精度损失）、实现尾置音频锚点桥接（`MossSuffixAnchorBridge`，无需外部声纹模型即可跨段保持 `[S01]` / `[S02]` 一致），并配套零正则流式解析、防幻觉死循环守卫与原生 80-mel 前端。
+
+仓库提供 Swift 库 `MossCoreAI`、macOS 命令行工具 `moss-cli` 和完整导出脚本。下载一次 **903.2 MiB** 的模型后，iPhone 和 Apple 芯片 Mac 都能完全离线转写、区分说话人并保留插话时重叠的时间戳。
 
 ---
 

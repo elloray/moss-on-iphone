@@ -4,7 +4,9 @@
 
 I wanted to turn conversations recorded on my Apple Watch into a transcript that shows **who said what, and when**, without uploading the audio. So I ported [MOSS-Transcribe-Diarize 0.9B](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) to the Apple Neural Engine on my iPhone.
 
-This is my personal port from Echo. It includes the `MossCoreAI` Swift library, a Mac command-line tool (`moss-cli`), and the model exporter. Once you have the **903.2 MiB** model, Core AI runs offline on iPhone and Apple silicon Macs. The transcript keeps separate speaker labels and overlapping timestamps when people talk over each other.
+This is the production port I run in Echo, going well beyond a plain Core AI weight conversion. To make a 0.9B diarized speech model run reliably on an iPhone in both foreground and background, this repo adds several key engineering pieces: fixing Apple ANE's FP16 subnormal flush-to-zero collapse (`SafeFTZMaxAbsRMSNorm`), fusing `causal_mask` + 6-bit `lm_head` + two-stage FP16 argmax into a single 100%-ANE decode graph to avoid iOS background CPU/GPU throttling, staggered encoder/decoder loading (`--staggered`, cutting peak RAM by ~350–450 MiB with zero accuracy loss), a suffix audio anchor bridge (`MossSuffixAnchorBridge`) for native cross-chunk `[S01]` / `[S02]` speaker continuity without an external voiceprint model, plus a regex-free streaming parser, loop/hallucination guardrails, and a native 80-mel frontend.
+
+The repository includes the `MossCoreAI` Swift library, a Mac command-line tool (`moss-cli`), and the reproducible exporter. Once you have the **903.2 MiB** model, Core AI runs completely offline on iPhone and Apple silicon Macs, keeping separate speaker labels and overlapping timestamps when people talk over each other.
 
 ---
 
