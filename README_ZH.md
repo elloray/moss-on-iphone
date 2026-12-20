@@ -1,10 +1,10 @@
-# MOSS-Transcribe-Diarize-CoreAI
+# MOSS on iPhone
 
-**[`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (0.9B) 的苹果原生 Core AI（iOS 27+ / macOS 27+）ANE 推理引擎、可复现模型导出脚本与无正则流式解析库。**
+[English](README.md) · [快速开始](#快速开始) · [中英文提示词](#prompt-与输出格式) · [预导出权重](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE)
 
-[English README](README.md) · [Hugging Face 预导出权重（`Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE`）](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE)
+我想直接在 iPhone 上把 Apple Watch 录下的对话整理成文字，能看出**谁在什么时候说了什么**，录音也不用上传。于是我把 [MOSS-Transcribe-Diarize 0.9B](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 移植到了 Apple Neural Engine 上。
 
-零第三方推理框架，纯原生 Swift + Apple Neural Engine 单次完成**50+ 语种语音转写 + 多说话人分离（`[S01]`、`[S02]`…）+ 句级时间戳 + 重叠插话（crosstalk）保留**，输出紧凑的 `[start][Sxx]text[end]` 格式，整包仅 **`903.2 MiB`**。
+这是我在 Echo 里用的个人移植版。仓库提供 Swift 库 `MossCoreAI`、macOS 命令行工具 `moss-cli` 和模型导出脚本。下载一次 **903.2 MiB** 的模型后，iPhone 和 Apple 芯片 Mac 都能用 Core AI 离线转写、区分说话人并保留插话时重叠的时间戳。
 
 ---
 
@@ -12,17 +12,17 @@
 
 - **上游模型**：[`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)（`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`，Apache-2.0）
 - **整包体积**：**`903.2 MiB`**（`947,050,660` 字节）
-- **上下文窗口**：**`2048` tokens**（单窗容纳 ~55–60 秒连续多人音频并保留 >1,100 输出 token 余量；导出脚本另支持 `1024` / `4096`）
-- **目标硬件**：8 GB+ iPhone（iPhone 15 Pro / 16 / 17 / 18 Pro，iOS 27+）与 Apple Silicon Mac（macOS 27+）；流式解析器、净化器、分词器与 80-mel 前端可独立运行于 **iOS 17+ / macOS 14+**
-- **内存占用**：常驻 `~1.16 GiB` · 活跃中位 `1.88 GiB` · 峰值 `2.33 GiB`（`mmap` int8 词嵌入常驻 `< 3 MiB`）
+- **上下文窗口**：**`2048` tokens**（每窗约 55–60 秒，导出脚本另支持 `1024` / `4096`）
+- **目标硬件**：8 GB+ iPhone（iPhone 15 Pro / 16 / 17 / 18 Pro，iOS 27+）与 Apple Silicon Mac（macOS 27+）。流式解析器、净化器、分词器与 80-mel 前端可独立运行于 **iOS 17+ / macOS 14+**
+- **内存占用**：常驻 `~1.16 GiB` · 活跃中位 `1,881 MiB` · 峰值 `2,333 MiB`（`mmap` int8 词嵌入常驻 `< 3 MiB`）
 - **iPhone 18 Pro ANE 实测速度**：278 条真实录音（110 分钟）**平均 `RTF = 0.122`（~8.2 倍实时）**，缓存热加载 **`261–358 ms`**
-- **原生能力**：多说话人分离（`[S01]`、`[S02]`…）、重叠时间戳（插话保留）与每 5 秒数字时间锚点（`12.5 tok/s`）
+- **语音能力**：上游支持 50 多种语言，可进行多说话人分离（`[S01]`、`[S02]`…）、重叠时间戳（插话保留）与每 5 秒数字时间锚点（`12.5 tok/s`）
 
 ---
 
-## 产品落地展示（基于 `MossCoreAI`）
+## 我在 Echo 里怎么用它
 
-本引擎提取自并长期实测于 **Echo（回声）**——一款端侧优先的 iOS / Apple Watch 全天候录音与对话回顾产品（以下为虚构演示数据）：
+在 Echo（回声）里，点一下转写原文就能跳到对应的录音。这个库提供文字、说话人编号和时间戳。图中的人名、回放界面和摘要由 Echo 提供，截图使用虚构的演示数据。
 
 <table>
   <tr>
@@ -55,49 +55,82 @@
 
 ## Prompt 与输出格式
 
-MOSS 会在 `<|audio_pad|>` 序列内每隔 5 秒（按 `12.5 tok/s`）插入数字时间锚点，随后附加标准转写指令：
+[内置的转写指令](Sources/MossCoreAI/MossTranscriptStreamParser.swift)有中文和英文两种。默认使用中文，加 `--en` 可切换为英文。这个选项只切换指令语言，不指定录音语言，也不要求翻译。模型在音频 token 序列中每 5 秒插入一个数字时间锚点，然后接收指令。
+
+### 中文指令（默认）
 
 ```text
 请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。
 ```
 
-标准输出格式：
+### 英文指令（`--en`）
 
 ```text
-[0.48][S01]Welcome everyone[1.66][12.26][S02]The new transcription pipeline is ready for evaluation[13.81][14.36][S01]Great, include the diarization results in the report[18.76]
+Transcribe the audio. For each segment, start with the timestamp and speaker ID ([S01], [S02], [S03], ...), then the spoken text, and end with the segment timestamp.
 ```
 
-- `start` 与 `end` 为秒级时间戳（完整保留插话重叠区间）；
-- `[S01]`、`[S02]`… 为窗口内匿名说话人编号。
+Swift 调用时可传入 `MossTranscribeOptions(preferChinesePrompt: false)`。在命令行中，可以同时加上 `--raw` 查看解码器原始输出。
+
+```bash
+swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b --en --raw dialogue.wav
+```
+
+### 原始输出
+
+下面是在 Mac 上用两种合成音色转写英文对话的实际输出。每段格式为 `[开始秒数][说话人编号]正文[结束秒数]`。
+
+```text
+[0.06][S01] Where should we meet on Saturday morning?[1.92][2.62][S02] Meet me at the lighthouse at six thirty. I will bring the camera.[6.36]
+```
+
+插话时两段时间可以重叠。`S01`、`S02` 是单个窗口内的匿名编号。长录音分窗后，同一个人可能在下一窗获得新的编号。
+
+<details>
+<summary>用英文指令转写中文录音，会发生什么？</summary>
+
+在一段普通话合成对话上，两种指令都输出了相同的中文原文。第一句识别正确，第二句有误，例如把「灯塔」听成了「东塔」。人名、地名等关键信息建议回听核对。
+
+```text
+[0.00][S01]周六的拍摄，在哪里集合？[2.52][3.17][S02]早上六点半，在东塔下见，我会在赏象街。[7.11]
+```
+
+</details>
 
 ---
 
 ## 快速开始
 
-### 1. 下载已验证的预导出权重（`903.2 MiB`）
+### 1. 获取代码和模型
+
+推理需要带 Core AI SDK 的 Xcode、iOS 27+ 真机或 macOS 27+ 的 Apple 芯片 Mac。下载脚本使用 Python 3 和 curl。只想测试流式解析、音频前端等组件，可以克隆仓库后直接运行 `swift test`，无需权重。
 
 ```bash
-# 官方 Hugging Face
-./scripts/download_model.sh ./models/moss-transcribe-diarize-0.9b
-
-# 国内镜像加速
-HF_ENDPOINT=https://hf-mirror.com ./scripts/download_model.sh ./models/moss-transcribe-diarize-0.9b
+git clone https://github.com/elloray/moss-on-iphone.git
+cd moss-on-iphone
+./scripts/download_model.sh
 ```
 
-脚本会自动校验全部文件的 SHA-256 完整性。
+脚本从 [Hugging Face](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE) 下载固定版本的权重，校验清单和每个文件的 SHA-256。已有相同模型时，可用 `./scripts/download_model.sh /已有模型目录` 跳过校验通过的文件。使用国内镜像时，在命令前加 `HF_ENDPOINT=https://hf-mirror.com`。
 
-### 2. macOS 27+ 命令行直接转写
+### 2. 在 Mac 上转写一段录音
+
+把 `dialogue.wav` 换成本地录音路径。首次加载可能需要几分钟，Core AI 会缓存编译结果。
 
 ```bash
-swift run -c release moss-cli \
-  --model ./models/moss-transcribe-diarize-0.9b \
-  /path/to/recording.m4a
+swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b dialogue.wav
+```
+
+上面那段双人对话的格式化输出如下。
+
+```text
+[000.06-001.92][S01] Where should we meet on Saturday morning?
+[002.62-006.36][S02] Meet me at the lighthouse at six thirty. I will bring the camera.
 ```
 
 ### 3. 接入现有 iOS 27+ / macOS 27+ 工程
 
 #### 方式 A：Xcode 直接添加 Swift Package
-1. 在 Xcode 菜单选择 **File → Add Package Dependencies…**，填入本仓库 GitHub 地址。
+1. 在 Xcode 菜单选择 **File → Add Package Dependencies…**，填入 `https://github.com/elloray/moss-on-iphone.git`。
 2. 将 **`MossCoreAI`** 库添加到你的 iOS App Target（真机 ANE 推理需 iOS 27.0+；如需兼容模拟器或更低系统版本，用 `#if canImport(CoreAI)` + `@available(iOS 27.0, *)` 即可无痛编译）。
 3. 真机测速与发版请确保开启 Swift 优化（`SWIFT_OPTIMIZATION_LEVEL = -O`）。
 
@@ -108,7 +141,7 @@ packages:
     url: https://github.com/elloray/moss-on-iphone.git
     from: "1.0.0"
     # 本地联调也可直接指向本地路径：
-    # path: ../MOSS-Transcribe-Diarize-CoreAI
+    # path: ../moss-on-iphone
 
 targets:
   YourApp:
@@ -130,21 +163,20 @@ targets: [
 ```
 
 #### iOS 工程落地推荐模式
-1. **模型不要打进 `.app` 安装包**：903 MiB 权重应在 App 内按需从 Hugging Face / 国内镜像下载到 `Application Support` 目录，并标记 `isExcludedFromBackup = true`（避免占满用户 iCloud 备份空间）。
-2. **显式管理引擎生命周期**：复用同一个 `MossCoreAIEngine` 实例做串行转写；后台任务传入 `MossLoadOptions(allowCompile: false)`；闲置 60–90 秒后将引用置 `nil` 即可释放 ~1.16 GiB 内存（下次加载命中 `AIModelCache.default` 仅 ~300 ms）：
+1. 优先复用已校验的相同模型。获得同一 App Group 授权的应用可以共用一份权重。单个应用可以按需下载到 `Application Support` 目录，并排除 iCloud 备份。
+2. 串行转写时复用同一个 `MossCoreAIEngine` 实例。后台任务传入 `MossLoadOptions(allowCompile: false)`，闲置后释放引擎。
 
 ```swift
+import Foundation
 import MossCoreAI
 
+#if canImport(CoreAI)
+@available(iOS 27.0, macOS 27.0, *)
 @MainActor
 final class SpeechService {
     private var engine: MossCoreAIEngine?
 
     func transcribe(fileURL: URL, modelDir: URL, inBackground: Bool = false) async throws -> MossTranscriptionResult {
-        #if canImport(CoreAI)
-        guard #available(iOS 27.0, macOS 27.0, *) else {
-            throw MossASRError.coreAIUnavailable
-        }
         if engine == nil {
             let loadOpts = MossLoadOptions(allowCompile: !inBackground)
             engine = try await MossCoreAIEngine.load(from: modelDir, options: loadOpts) { stage in
@@ -152,9 +184,6 @@ final class SpeechService {
             }
         }
         return try await engine!.transcribe(audioFileURL: fileURL)
-        #else
-        throw MossASRError.coreAIUnavailable // iOS 模拟器占位降级
-        #endif
     }
 
     /// 闲置释放 ~1.16 GiB 常驻内存；下次加载命中系统缓存仅 ~260–360 ms
@@ -162,6 +191,7 @@ final class SpeechService {
         engine = nil
     }
 }
+#endif
 ```
 
 ### 4. 独立使用流式解析器与防循环守卫（iOS 17+ / macOS 14+）
@@ -215,17 +245,17 @@ let tail = parser.finish(fallbackEndTime: audioDuration)
 scale = torch.tensor(0.0625, dtype=x.dtype, device=x.device)
 m = x.abs().amax(dim=1, keepdim=True) * scale + eps  # m ∈ [1e-4, 4094]
 x_scaled = x / m                                     # 1/m >= 2.44e-4（高于 FP16 min-normal 4 倍以上）
-# |x_scaled| <= 16 -> x_scaled^2 <= 256（平方和绝不发生 FP16 溢出）
+# |x_scaled| <= 16 -> x_scaled^2 <= 256（单项平方在 FP16 范围内）
 ```
 
-在 FP16 全动态范围（`|x| ≤ 65,504`）内彻底根治 ANE FTZ 清零，零精度损失恢复真机效果。
+在 FP16 全动态范围（`|x| ≤ 65,504`）内避免了真机测试中观察到的倒数下溢问题。
 
 </details>
 
 <details>
 <summary><strong>2. 提示词与热词须知：请勿在 MOSS Prompt 末尾拼接热词列表</strong></summary>
 
-- `MOSS-Transcribe-Diarize` 仅在官方标准转写指令上做过 SFT 微调，未针对热词后缀做过训练。
+- [上游模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)支持热词提示。本项目的量化解码器默认使用内置转写指令。
 - 若在 Prompt 末尾追加 `热词提示：...`，在低信噪比或纯噪音片段上容易诱发 0.9B 解码器围绕热词脑补整段虚构内容。
 - **建议**：始终保持官方纯净指令（`MossCoreAIEngine` 已默认如此），把领域术语表与专名纠错放在下游后处理或总结模型阶段完成。
 
@@ -249,9 +279,11 @@ x_scaled = x / m                                     # 1/m >= 2.44e-4（高于 F
 
 ## 从头复现权重导出与运行测试
 
+完整导出需要 Apple 芯片 Mac、`hf` 命令行工具和 `uv`。如果已有上游快照或指定版本的 Apple 工具链，可设置 `MOSS_HF_DIR` 和 `COREAI_MODELS_DIR` 复用。
+
 ```bash
 # 1. 拉取上游 OpenMOSS-Team/MOSS-Transcribe-Diarize 权重快照
-huggingface-cli download OpenMOSS-Team/MOSS-Transcribe-Diarize \
+hf download OpenMOSS-Team/MOSS-Transcribe-Diarize \
   --revision e6d68cdfcddbdad1a7e8454f0cb859cad76e2502 \
   --local-dir ./build/deps/moss-transcribe-diarize-hf
 

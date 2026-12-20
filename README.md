@@ -1,10 +1,10 @@
-# MOSS-Transcribe-Diarize-CoreAI
+# MOSS on iPhone
 
-**Native Apple Core AI (iOS 27+ / macOS 27+) ANE inference engine, reproducible model exporter, and zero-regex streaming transcript parser for [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (0.9B).**
+[中文文档](README_ZH.md) · [Quick start](#quick-start) · [English and Chinese prompts](#prompt--output-format) · [Model weights](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE)
 
-[中文文档](README_ZH.md) · [Pre-exported Weights on Hugging Face (`Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE`)](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE)
+I wanted to turn conversations recorded on my Apple Watch into a transcript that shows **who said what, and when**, without uploading the audio. So I ported [MOSS-Transcribe-Diarize 0.9B](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) to the Apple Neural Engine on my iPhone.
 
-In a single on-device Apple Neural Engine (ANE) pass — with **zero third-party inference SDKs** — this package performs joint **speech recognition, multi-speaker diarization (`[S01]`, `[S02]`, …), utterance-level timestamps, and overlapping speech (crosstalk) handling** across **50+ languages**, outputting compact `[start][Sxx]text[end]` transcripts in just **`903.2 MiB`**.
+This is my personal port from Echo. It includes the `MossCoreAI` Swift library, a Mac command-line tool (`moss-cli`), and the model exporter. Once you have the **903.2 MiB** model, Core AI runs offline on iPhone and Apple silicon Macs. The transcript keeps separate speaker labels and overlapping timestamps when people talk over each other.
 
 ---
 
@@ -12,17 +12,17 @@ In a single on-device Apple Neural Engine (ANE) pass — with **zero third-party
 
 - **Upstream Model**: [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`, Apache-2.0)
 - **Total Bundle Size**: **`903.2 MiB`** (`947,050,660` bytes)
-- **Context Length**: **`2048` tokens** (~55–60s continuous multi-speaker audio per window with >1,100 output tokens headroom; exporter also supports `1024` / `4096`)
-- **Target Hardware**: 8 GB+ iPhone (iPhone 15 Pro / 16 / 17 / 18 Pro, iOS 27+) & Apple Silicon Mac (macOS 27+); streaming parser, sanitizer, tokenizer, and 80-mel frontend work standalone on **iOS 17+ / macOS 14+**
-- **Memory Footprint**: `~1.16 GiB` warm resident · `1.88 GiB` median active · `2.33 GiB` peak (`mmap` int8 embeddings `< 3 MiB` RAM)
+- **Context Length**: **`2048` tokens** (about 55–60s per window, also exportable at `1024` / `4096`)
+- **Target Hardware**: 8 GB+ iPhone (iOS 27+) or Apple silicon Mac (macOS 27+). The streaming parser, sanitizer, tokenizer, and 80-mel frontend work standalone on **iOS 17+ / macOS 14+**
+- **Memory Footprint**: `~1.16 GiB` warm resident · `1,881 MiB` median active · `2,333 MiB` peak (`mmap` int8 embeddings `< 3 MiB` RAM)
 - **Live iPhone 18 Pro ANE Speed**: **Avg `RTF = 0.122` (~8.2× realtime)** across 278 real recordings (110 min audio), **`261–358 ms`** warm cache reload
-- **Native Capabilities**: Multi-speaker diarization (`[S01]`, `[S02]`, …), overlapping timestamps (crosstalk), and 5-second numeric time anchors (`12.5 tok/s`)
+- **Speech**: 50+ languages in the upstream model, multi-speaker diarization (`[S01]`, `[S02]`, …), overlapping timestamps (crosstalk), and 5-second numeric time anchors (`12.5 tok/s`)
 
 ---
 
-## In Action (Powered by `MossCoreAI`)
+## How I use it in Echo
 
-Built for and battle-tested in **Echo** (an on-device iOS & Apple Watch ambient voice recorder & timeline app; demo data shown below):
+In Echo, I can tap a line in the transcript to play that part of the recording. The library supplies the text, speaker IDs and timestamps. Echo adds the names, playback controls and summaries shown below. These screenshots use fictional data.
 
 <table>
   <tr>
@@ -55,55 +55,82 @@ Converted using Apple's pinned [`apple/coreai-models`](https://github.com/apple/
 
 ## Prompt & Output Format
 
-MOSS inserts periodic numeric time markers (every 5 seconds at `12.5 tok/s`) inside the `<|audio_pad|>` span, followed by the canonical instruction prompt:
+The [built-in instructions](Sources/MossCoreAI/MossTranscriptStreamParser.swift) are available in English and Chinese. Chinese is the default. Use `--en` for the English instruction. This only changes the prompt language. It does not select the spoken language or request a translation. MOSS inserts a numeric time marker every five seconds in the audio token sequence before the instruction.
+
+### English prompt (`--en`)
+
+```text
+Transcribe the audio. For each segment, start with the timestamp and speaker ID ([S01], [S02], [S03], ...), then the spoken text, and end with the segment timestamp.
+```
+
+### Chinese prompt (default)
 
 ```text
 请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。
 ```
 
-Canonical decoder output format:
+In Swift, pass `MossTranscribeOptions(preferChinesePrompt: false)` for English. On the command line, add `--raw` to see the decoder output.
 
-```text
-[0.48][S01]Welcome everyone[1.66][12.26][S02]The new transcription pipeline is ready for evaluation[13.81][14.36][S01]Great, include the diarization results in the report[18.76]
+```bash
+swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b --en --raw dialogue.wav
 ```
 
-- `start` and `end` are utterance timestamps in seconds (overlapping intervals are preserved for crosstalk).
-- `[S01]`, `[S02]`, … are anonymous per-window speaker labels.
+### Raw output
+
+Each turn follows the pattern `[start][speaker]text[end]`. This is the actual output for a conversation between two synthetic English voices on a Mac.
+
+```text
+[0.06][S01] Where should we meet on Saturday morning?[1.92][2.62][S02] Meet me at the lighthouse at six thirty. I will bring the camera.[6.36]
+```
+
+Timestamps are in seconds and can overlap. Speaker labels such as `S01` and `S02` are anonymous and local to one window. In long recordings, the same person may get a new ID in the next window.
+
+<details>
+<summary>What happens with Chinese audio and the English prompt?</summary>
+
+On a synthetic Mandarin clip, both prompts produced the same Chinese transcript. The first turn was correct, but the model misheard parts of the second, including `灯塔` (lighthouse) as `东塔`. Check names and places against the audio.
+
+```text
+[0.00][S01]周六的拍摄，在哪里集合？[2.52][3.17][S02]早上六点半，在东塔下见，我会在赏象街。[7.11]
+```
+
+</details>
 
 ---
 
 ## Quick Start
 
-### 1. Download Verified Pre-Exported Weights (`903.2 MiB`)
+### 1. Get the code and model
+
+Inference requires Xcode with the Core AI SDK and either an iPhone running iOS 27+ or an Apple silicon Mac running macOS 27+. The downloader uses Python 3 and curl. To try the parser and audio frontend without weights, clone the repo and run `swift test`.
 
 ```bash
-./scripts/download_model.sh ./models/moss-transcribe-diarize-0.9b
-
-# Optional China mirror:
-HF_ENDPOINT=https://hf-mirror.com ./scripts/download_model.sh ./models/moss-transcribe-diarize-0.9b
+git clone https://github.com/elloray/moss-on-iphone.git
+cd moss-on-iphone
+./scripts/download_model.sh
 ```
 
-Weights are hosted on Hugging Face at [`Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE`](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE) and automatically SHA-256 verified by `download_model.sh`.
+The script pins the [Hugging Face weights](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE) and checks the SHA-256 of the manifest and each file. If you already have this bundle, run `./scripts/download_model.sh /path/to/existing/bundle` to reuse verified files. To use the China mirror, prefix the command with `HF_ENDPOINT=https://hf-mirror.com`.
 
-### 2. Run the macOS 27+ CLI Tool
+### 2. Transcribe a recording on Mac
+
+Replace `dialogue.wav` with a local audio file. The first run can take several minutes while Core AI compiles and caches the model.
 
 ```bash
-swift run -c release moss-cli \
-  --model ./models/moss-transcribe-diarize-0.9b \
-  /path/to/recording.m4a
+swift run -c release moss-cli --model ./models/moss-transcribe-diarize-0.9b dialogue.wav
 ```
 
-Example output:
+The formatted output for the same two synthetic speakers looks like this.
 
 ```text
-[001.15-009.23][S01] 对我觉得是不是可以先找一部分人看大家的反馈，再咨询一下其他业务方。
-[011.11-011.41][S02] 嗯。
+[000.06-001.92][S01] Where should we meet on Saturday morning?
+[002.62-006.36][S02] Meet me at the lighthouse at six thirty. I will bring the camera.
 ```
 
 ### 3. Integrate into an Existing iOS 27+ / macOS 27+ Project
 
 #### Option A — Xcode (Swift Package Manager)
-1. In Xcode, select **File → Add Package Dependencies…** and paste this repository's URL.
+1. In Xcode, select **File → Add Package Dependencies…** and paste `https://github.com/elloray/moss-on-iphone.git`.
 2. Add the **`MossCoreAI`** library product to your iOS App target (set target Deployment Target to **iOS 27.0+** for ANE inference, or keep a lower minimum with `#if canImport(CoreAI)` + `@available(iOS 27.0, *)`).
 3. Make sure your release/test configuration compiles Swift with **`-O`** (`SWIFT_OPTIMIZATION_LEVEL = -O`).
 
@@ -114,7 +141,7 @@ packages:
     url: https://github.com/elloray/moss-on-iphone.git
     from: "1.0.0"
     # Or during local development:
-    # path: ../MOSS-Transcribe-Diarize-CoreAI
+    # path: ../moss-on-iphone
 
 targets:
   YourApp:
@@ -136,21 +163,20 @@ targets: [
 ```
 
 #### Recommended iOS Production Integration Pattern
-1. **Do not embed the 903 MiB model inside your `.app` bundle** — download the files on demand from Hugging Face into `URL.applicationSupportDirectory` (and set `resourceValues.isExcludedFromBackup = true` so iCloud backup does not bloat).
-2. **Manage engine lifecycle explicitly** — hold a single `MossCoreAIEngine` instance while transcribing, pass `MossLoadOptions(allowCompile: false)` in background tasks, and set the reference to `nil` after an idle timeout (e.g. 60–90s) to release ~1.16 GiB RAM:
+1. Reuse an existing verified model directory where possible. Apps with a shared App Group can share the same weights. For a single app, download the model on demand into `URL.applicationSupportDirectory` and exclude it from backups.
+2. Keep one `MossCoreAIEngine` instance for sequential transcription. Pass `MossLoadOptions(allowCompile: false)` in background tasks and release the engine when idle.
 
 ```swift
+import Foundation
 import MossCoreAI
 
+#if canImport(CoreAI)
+@available(iOS 27.0, macOS 27.0, *)
 @MainActor
 final class SpeechService {
     private var engine: MossCoreAIEngine?
 
     func transcribe(fileURL: URL, modelDir: URL, inBackground: Bool = false) async throws -> MossTranscriptionResult {
-        #if canImport(CoreAI)
-        guard #available(iOS 27.0, macOS 27.0, *) else {
-            throw MossASRError.coreAIUnavailable
-        }
         if engine == nil {
             let loadOpts = MossLoadOptions(allowCompile: !inBackground)
             engine = try await MossCoreAIEngine.load(from: modelDir, options: loadOpts) { stage in
@@ -158,9 +184,6 @@ final class SpeechService {
             }
         }
         return try await engine!.transcribe(audioFileURL: fileURL)
-        #else
-        throw MossASRError.coreAIUnavailable // iOS Simulator fallback
-        #endif
     }
 
     /// Reclaims ~1.16 GiB resident ANE memory; next reload hits AIModelCache.default in ~260–360 ms.
@@ -168,6 +191,7 @@ final class SpeechService {
         engine = nil
     }
 }
+#endif
 ```
 
 ### 4. Use the Streaming Parser & Guardrails Standalone (iOS 17+ / macOS 14+)
@@ -225,17 +249,17 @@ Scale `amax(|x|)` by **`0.0625` (`1/16`)** with an additive floor (also avoiding
 scale = torch.tensor(0.0625, dtype=x.dtype, device=x.device)
 m = x.abs().amax(dim=1, keepdim=True) * scale + eps  # m in [1e-4, 4094]
 x_scaled = x / m                                     # 1/m >= 2.44e-4 (>= 4x above FP16 min-normal)
-# |x_scaled| <= 16 -> x_scaled^2 <= 256 (zero FP16 overflow in sum of squares)
+# |x_scaled| <= 16 -> x_scaled^2 <= 256 (each square fits in FP16)
 ```
 
-This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic range (`|x| ≤ 65,504`) while keeping `(x/m)² ≤ 256`, restoring exact FP16 parity on physical iPhone ANE.
+This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic range (`|x| ≤ 65,504`) while keeping `(x/m)² ≤ 256`, avoiding the observed reciprocal underflow on iPhone.
 
 </details>
 
 <details>
 <summary><strong>2. Prompt & Hotword Advisory: Keep the Canonical Instruction Unmodified</strong></summary>
 
-- `MOSS-Transcribe-Diarize` was SFT-trained strictly on its canonical diarization instruction without hotword suffixes.
+- The [upstream model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) supports hotwords. This port uses the built-in prompts for the quantized decoder.
 - Appending custom hotword lists (e.g. `热词提示：...`) to the user prompt can cause the 0.9B decoder to hallucinate fabricated sentences/stories around those hotwords on low-SNR or background-noise clips.
 - **Recommendation**: Always pass the canonical prompt unmodified (`MossCoreAIEngine` does this by default) and apply user glossaries/terminology corrections in downstream post-processing or an LLM recap stage instead.
 
@@ -259,17 +283,19 @@ This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic rang
 
 ## Reproducing Weights from Scratch & Running Tests
 
-Requires an Apple Silicon Mac with Python 3.11+ (`uv` or `.venv`), `coreai-torch 0.4.3`, and the pinned [`apple/coreai-models`](https://github.com/apple/coreai-models) commit `f6657f71417cf52ed68e940e4a237beb56c20f09`:
+Requires an Apple silicon Mac with the `hf` CLI, `uv` (or a prepared Python environment in the Apple checkout), `coreai-torch 0.4.3`, and the pinned [`apple/coreai-models`](https://github.com/apple/coreai-models) commit `f6657f71417cf52ed68e940e4a237beb56c20f09`:
 
 ```bash
 # 1. Download upstream OpenMOSS-Team/MOSS-Transcribe-Diarize snapshot
-huggingface-cli download OpenMOSS-Team/MOSS-Transcribe-Diarize \
+hf download OpenMOSS-Team/MOSS-Transcribe-Diarize \
   --revision e6d68cdfcddbdad1a7e8454f0cb859cad76e2502 \
   --local-dir ./build/deps/moss-transcribe-diarize-hf
 
 # 2. Export 8-bit encoder + 6-bit SafeFTZ decoder + int8 mmap embeddings + tokenizer
 ./scripts/export_coreai_moss_asr.sh ./build/models/moss-transcribe-diarize-0.9b
 ```
+
+Set `MOSS_HF_DIR` and `COREAI_MODELS_DIR` to reuse an existing snapshot and pinned Apple checkout.
 
 Useful exporter flags (`scripts/export_coreai_moss_asr.py`): `--context 1024|2048|4096`, `--encoder-bits 8`, `--backbone-bits 6`, `--lm-head-bits 6`, `--encoder-only`, `--decoder-only`.
 

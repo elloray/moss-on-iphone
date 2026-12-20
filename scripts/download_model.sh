@@ -1,56 +1,56 @@
 #!/bin/bash
-# Download the pre-exported, iPhone ANE-verified MOSS-Transcribe-Diarize 0.9B Core AI bundle from Hugging Face.
+# Fetch only missing or changed files from the pinned Core AI bundle.
 set -euo pipefail
 
 DEST="${1:-./models/moss-transcribe-diarize-0.9b}"
 HOST="${HF_ENDPOINT:-https://huggingface.co}"
-HOST="${HOST%/}"
 REPO_ID="Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE"
-BASE="$HOST/$REPO_ID/resolve/main/v1/moss-transcribe-diarize-0.9b"
+REVISION="454bfeca944f28c736254311cd2cc622ced4b072"
+BASE="${HOST%/}/$REPO_ID/resolve/$REVISION/v1/moss-transcribe-diarize-0.9b"
 
-mkdir -p "$DEST/audio_encoder.aimodel" "$DEST/decoder.aimodel" "$DEST/tokenizer"
-
-FILES=(
-    "metadata.json"
-    "echo-model.json"
-    "LICENSE"
-    "SOURCE.txt"
-    "embed_tokens.safetensors"
-    "audio_encoder.aimodel/main.hash"
-    "audio_encoder.aimodel/main.mlirb"
-    "audio_encoder.aimodel/metadata.json"
-    "decoder.aimodel/main.hash"
-    "decoder.aimodel/main.mlirb"
-    "decoder.aimodel/metadata.json"
-    "tokenizer/tokenizer.json"
-    "tokenizer/tokenizer_config.json"
-)
-
-echo "Downloading MOSS-Transcribe-Diarize 0.9B Core AI ANE bundle from $HOST/$REPO_ID ..."
-for rel in "${FILES[@]}"; do
-    echo "  -> $rel"
-    curl -fL --progress-bar "$BASE/$rel" -o "$DEST/$rel"
-done
-
-# Verify SHA-256 checksums against the bundle manifest when python3 is available.
-if command -v python3 >/dev/null 2>&1 && [ -f "$DEST/echo-model.json" ]; then
-    python3 - "$DEST" << 'PY'
-import hashlib, json, sys
+python3 - "$DEST" "$BASE" <<'PY'
+import hashlib
+import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 
 root = Path(sys.argv[1])
-manifest = json.loads((root / "echo-model.json").read_text(encoding="utf-8"))
-for entry in manifest["files"]:
-    p = root / entry["path"]
+base = sys.argv[2]
+
+
+def digest(path):
     h = hashlib.sha256()
-    with p.open("rb") as f:
+    with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    got = h.hexdigest()
-    if got != entry["sha256"]:
-        raise SystemExit(f"SHA-256 mismatch for {entry['path']}: expected {entry['sha256']}, got {got}")
-print(f"Verified {len(manifest['files'])} files (manifest sha256={manifest['sha256'][:16]}...).")
-PY
-fi
+    return h.hexdigest()
 
-echo "Done! Bundle ready at: $DEST"
+
+def fetch(rel, expected):
+    dest = root / rel
+    if dest.is_file() and digest(dest) == expected:
+        print(f"Verified existing {rel}", flush=True)
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading {rel}", flush=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        part = Path(tmp) / "download"
+        subprocess.run(["curl", "-fL", "--retry", "3", "--progress-bar",
+                        "-o", str(part), f"{base}/{rel}"], check=True)
+        if digest(part) != expected:
+            raise SystemExit(f"SHA-256 mismatch for {rel}. Check the download source.")
+        part.replace(dest)
+    return dest
+
+
+# Authenticate the manifest before using any of its paths, including on mirrors.
+manifest_path = fetch("echo-model.json", "fd583cd57e421bd96257623729170b35a485f35196b11041cd87b54f7789def5")
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+fetch("LICENSE", "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e")
+fetch("SOURCE.txt", "c1578e322a7db5520ce29be30fef54d43f4e18a6bbb88d89f34bf721c6cb566a")
+for entry in manifest["files"]:
+    fetch(entry["path"], entry["sha256"])
+print(f"Verified {len(manifest['files'])} model files. Bundle ready at {root}")
+PY
