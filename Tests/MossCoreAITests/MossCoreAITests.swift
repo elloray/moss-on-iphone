@@ -306,4 +306,114 @@ final class MossCoreAITests: XCTestCase {
         let tooLong = [Float](repeating: 0.05, count: 56 * sr)
         XCTAssertNil(MossSuffixAnchorBridge.prepare(newAudioPCM: tooLong, anchors: [MossSpeakerAnchor(canonicalSpeakerID: 1, pcm16k: anc1)]))
     }
+
+    // MARK: - 7. v2 Runtime Additions (Incremental Decode, Cache, SIMD8 Tail, Top-K Models)
+
+    func testTokenizerCachedAndIncrementalUTF8Decode() throws {
+        // Minimal GPT-2 byte-level BPE tokenizer covering ASCII + raw UTF-8 bytes of "你好"
+        // (你 = 0xE4 0xBD 0xA0, 好 = 0xE5 0xA5 0xBD) split across token boundaries.
+        // GPT-2 byte->unicode: 0xE4 -> U+00E4, 0xBD -> U+00BD, 0xA0 -> U+0142 ('ł'),
+        // 0xE5 -> U+00E5, 0xA5 -> U+00A5.
+        let json: [String: Any] = [
+            "model": [
+                "vocab": [
+                    "h": 0, "i": 1,
+                    "\u{00E4}": 2, "\u{00BD}": 3, "\u{0142}": 4,
+                    "\u{00E5}": 5, "\u{00A5}": 6,
+                ],
+                "merges": [] as [String],
+            ],
+            "added_tokens": [
+                ["id": 151643, "content": "<|endoftext|>", "special": true],
+                ["id": 151644, "content": "<|im_start|>", "special": true],
+                ["id": 151645, "content": "<|im_end|>", "special": true],
+                ["id": 151669, "content": "<|audio_start|>", "special": true],
+                ["id": 151670, "content": "<|audio_end|>", "special": true],
+                ["id": 151671, "content": "<|audio_pad|>", "special": true],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("moss-tok-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try data.write(to: tmp)
+
+        let tok1 = try MossTokenizer.cached(tokenizerJSONURL: tmp)
+        let tok2 = try MossTokenizer.cached(tokenizerJSONURL: tmp)
+        XCTAssertTrue(tok1 === tok2)
+
+        // Feed split 3-byte UTF-8 tokens one chunk at a time: [0,1,2] -> "hi" (0xE4 pending), [3,4,5] -> "你" (0xE5 pending), [6,3] -> "好"
+        let tokens: [Int32] = [0, 1, 2, 3, 4, 5, 6, 3]
+        var pending = [UInt8]()
+        let p1 = tok1.decodeIncremental(tokens[0..<3], pendingBytes: &pending)
+        let p2 = tok1.decodeIncremental(tokens[3..<6], pendingBytes: &pending)
+        let p3 = tok1.decodeIncremental(tokens[6..<8], pendingBytes: &pending)
+        XCTAssertEqual(p1, "hi")
+        XCTAssertEqual(p2, "你")
+        XCTAssertEqual(p3, "好")
+        XCTAssertTrue(pending.isEmpty)
+        XCTAssertEqual(p1 + p2 + p3, tok1.decode(tokens))
+    }
+
+    func testMappedInt8EmbeddingsSIMD8AndScalarTail() throws {
+        // Hidden size 11 exercises 1 full SIMD8<Float> vector (8 lanes) + 3 scalar tail elements.
+        let vocab = 2
+        let hidden = 11
+        var weights = [Int8](repeating: 0, count: vocab * hidden)
+        var scales = [Float16](repeating: 0, count: vocab)
+        for v in 0..<vocab {
+            scales[v] = Float16(0.125 * Float(v + 1))
+            for h in 0..<hidden {
+                weights[v * hidden + h] = Int8((h - 5) * (v + 2))
+            }
+        }
+        let wBytes = vocab * hidden
+        let sBytes = vocab * 2
+        let header: [String: Any] = [
+            "weight": ["dtype": "I8", "shape": [vocab, hidden], "data_offsets": [0, wBytes]],
+            "scale": ["dtype": "F16", "shape": [vocab], "data_offsets": [wBytes, wBytes + sBytes]],
+        ]
+        let headerData = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+        var fileData = Data()
+        var hLen = UInt64(headerData.count).littleEndian
+        withUnsafeBytes(of: &hLen) { fileData.append(contentsOf: $0) }
+        fileData.append(headerData)
+        weights.withUnsafeBytes { fileData.append(contentsOf: $0) }
+        scales.withUnsafeBytes { fileData.append(contentsOf: $0) }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("moss-emb-tail-\(UUID().uuidString).safetensors")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try fileData.write(to: tmp)
+
+        let reader = try MossMappedEmbeddings(url: tmp)
+        var row = [Float16](repeating: 0, count: hidden)
+        row.withUnsafeMutableBufferPointer { buf in
+            reader.writeEmbedding(tokenId: 1, to: buf.baseAddress!)
+        }
+        for h in 0..<hidden {
+            let expected = Float16(Float(Int8((h - 5) * 3)) * Float(Float16(0.25)))
+            XCTAssertEqual(row[h], expected)
+        }
+    }
+
+    func testTopKCandidateModelDefaultsAndEquality() {
+        let cand = MossTokenCandidate(
+            tokenText: "向",
+            probability: 0.37,
+            alternatives: [MossTokenAlternative(text: "象", probability: 0.29)],
+            contextSnippet: "在赏向街"
+        )
+        let res = MossTranscriptionResult(
+            segments: [],
+            plainText: "",
+            rawOutput: "",
+            usedFallback: false,
+            latencyMs: 100,
+            tokenCount: 10,
+            audioSeconds: 2.0,
+            lowConfidenceHints: [cand]
+        )
+        XCTAssertEqual(res.lowConfidenceHints.count, 1)
+        XCTAssertEqual(res.lowConfidenceHints.first?.alternatives.first?.text, "象")
+        XCTAssertEqual(res.lowConfidenceHints.first?.contextSnippet, "在赏向街")
+    }
 }

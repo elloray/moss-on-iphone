@@ -160,6 +160,38 @@ public struct MossTranscribeOptions: Sendable {
     }
 }
 
+/// An alternative token candidate emitted by a v2 ANE Top-K decoder at an uncertain decode position.
+public struct MossTokenAlternative: Equatable, Sendable {
+    public let text: String
+    public let probability: Float
+
+    public init(text: String, probability: Float) {
+        self.text = text
+        self.probability = probability
+    }
+}
+
+/// A sparse low-confidence acoustic token/subword span with surrounding spoken context,
+/// suitable for downstream phonetic or LLM glossary rescoring without full-vocab logits readback.
+public struct MossTokenCandidate: Equatable, Sendable {
+    public let tokenText: String
+    public let probability: Float
+    public let alternatives: [MossTokenAlternative]
+    public let contextSnippet: String?
+
+    public init(
+        tokenText: String,
+        probability: Float,
+        alternatives: [MossTokenAlternative],
+        contextSnippet: String? = nil
+    ) {
+        self.tokenText = tokenText
+        self.probability = probability
+        self.alternatives = alternatives
+        self.contextSnippet = contextSnippet
+    }
+}
+
 /// Structured output returned by `MossCoreAIEngine.transcribe`.
 public struct MossTranscriptionResult: Equatable, Sendable {
     /// Diarized, audio-timed utterance segments (`[start][Sxx]text[end]`).
@@ -180,6 +212,8 @@ public struct MossTranscriptionResult: Equatable, Sendable {
     public let anchorMappedSpeakerIDs: Set<Int>
     /// True when `MossSuffixAnchorBridge` resolved canonical/session speaker numbering.
     public let didApplyAnchorBridge: Bool
+    /// Sparse low-confidence acoustic alternatives when the loaded decoder exports `next_token_topk` (v2 bundles).
+    public let lowConfidenceHints: [MossTokenCandidate]
 
     /// Real-time factor (`inferenceSeconds / audioSeconds`); lower is faster (`0.12` = 8.3x realtime).
     public var rtf: Double {
@@ -195,7 +229,8 @@ public struct MossTranscriptionResult: Equatable, Sendable {
         tokenCount: Int,
         audioSeconds: Double,
         anchorMappedSpeakerIDs: Set<Int> = [],
-        didApplyAnchorBridge: Bool = false
+        didApplyAnchorBridge: Bool = false,
+        lowConfidenceHints: [MossTokenCandidate] = []
     ) {
         self.segments = segments
         self.plainText = plainText
@@ -206,6 +241,7 @@ public struct MossTranscriptionResult: Equatable, Sendable {
         self.audioSeconds = audioSeconds
         self.anchorMappedSpeakerIDs = anchorMappedSpeakerIDs
         self.didApplyAnchorBridge = didApplyAnchorBridge
+        self.lowConfidenceHints = lowConfidenceHints
     }
 }
 
@@ -217,6 +253,8 @@ public struct MossBundleMetadata: Decodable, Sendable {
         public let hidden_size: Int?
         public let eos_token_ids: [Int32]?
         public let argmax_block_size: Int?
+        public let split_prefill: Bool?
+        public let topk: Int?
     }
 
     public struct ASRConfig: Decodable, Sendable {
@@ -254,10 +292,24 @@ public actor MossCoreAIEngine {
     }
 
     private final class DecoderSlot {
+        struct PrefillBuffers {
+            var x: NDArray
+            var pos: NDArray
+            var step: NDArray
+            var targetPos: NDArray?
+            var mask: NDArray?
+        }
+
         let model: AIModel
+        /// Optional v2 backbone-only prefill functions (`prefill_{ctx}_{8,16,64,128,256}`) that skip `lm_head` & argmax.
+        let prefillFns: [Int: InferenceFunction]
+        let prefillSortedQ: [Int]
+        var prefillBufs: [Int: PrefillBuffers]
         let extendFns: [Int: InferenceFunction]
+        var extendBufs: [Int: PrefillBuffers]
         let lmHeadFn: InferenceFunction?
         let isFusedDecode: Bool
+        let exportsTopK: Bool
         var kCache: NDArray
         var vCache: NDArray
         let kBytes: Int
@@ -271,9 +323,13 @@ public actor MossCoreAIEngine {
 
         init(
             model: AIModel,
+            prefillFns: [Int: InferenceFunction],
+            prefillBufs: [Int: PrefillBuffers],
             extendFns: [Int: InferenceFunction],
+            extendBufs: [Int: PrefillBuffers],
             lmHeadFn: InferenceFunction?,
             isFusedDecode: Bool,
+            exportsTopK: Bool,
             kCache: NDArray,
             vCache: NDArray,
             kBytes: Int,
@@ -286,9 +342,14 @@ public actor MossCoreAIEngine {
             lmIn: NDArray?
         ) {
             self.model = model
+            self.prefillFns = prefillFns
+            self.prefillSortedQ = prefillFns.keys.sorted(by: >)
+            self.prefillBufs = prefillBufs
             self.extendFns = extendFns
+            self.extendBufs = extendBufs
             self.lmHeadFn = lmHeadFn
             self.isFusedDecode = isFusedDecode
+            self.exportsTopK = exportsTopK
             self.kCache = kCache
             self.vCache = vCache
             self.kBytes = kBytes
@@ -308,6 +369,10 @@ public actor MossCoreAIEngine {
     public nonisolated let contextLength: Int
     /// True when the loaded decoder fuses in-graph `causal_mask`, `lm_head`, and two-stage ANE FP16 argmax.
     public nonisolated let isFusedDecode: Bool
+    /// True when the loaded v2 decoder provides backbone-only `prefill_{ctx}_{8,16,64,128}` entrypoints.
+    public nonisolated let isSplitPrefill: Bool
+    /// True when the loaded v2 decoder exports native ANE `next_token_topk` acoustic alternatives.
+    public nonisolated let exportsTopK: Bool
     /// True when encoder and decoder are loaded strictly one at a time to lower peak memory.
     public nonisolated let isStaggeredComponents: Bool
 
@@ -357,7 +422,7 @@ public actor MossCoreAIEngine {
         let contextLength = meta.language.max_context_length
 
         try await progress?("Loading tokenizer and mmap int8 embeddings")
-        let tokenizer = try MossTokenizer(tokenizerJSONURL: tokURL)
+        let tokenizer = try MossTokenizer.cached(tokenizerJSONURL: tokURL)
         let embedder = try MossMappedEmbeddings(url: embURL)
         try Task.checkCancellation()
 
@@ -367,12 +432,16 @@ public actor MossCoreAIEngine {
         try await progress?("Loading MOSS decoder (ANE)")
         let decHit: Bool
         let isFused: Bool
+        let isSplitPrefill: Bool
+        let exportsTopK: Bool
         let initialDecoderSlot: DecoderSlot?
         do {
             let (decModel, hit) = try await loadComponent(at: decURL, options: options, component: "decoder")
             decHit = hit
             let slot = try makeDecoderSlot(model: decModel, contextLength: contextLength)
             isFused = slot.isFusedDecode
+            isSplitPrefill = !slot.prefillFns.isEmpty
+            exportsTopK = slot.exportsTopK
             initialDecoderSlot = options.staggeredComponents ? nil : slot
         }
         try Task.checkCancellation()
@@ -391,6 +460,8 @@ public actor MossCoreAIEngine {
             initialEncoderSlot: initialEncoderSlot,
             initialDecoderSlot: initialDecoderSlot,
             isFusedDecode: isFused,
+            isSplitPrefill: isSplitPrefill,
+            exportsTopK: exportsTopK,
             cacheHit: isPrecompiled ? true : (encHit && decHit),
             embedder: embedder,
             tokenizer: tokenizer,
@@ -454,10 +525,56 @@ public actor MossCoreAIEngine {
     }
 
     private static func makeDecoderSlot(model: AIModel, contextLength: Int) throws -> DecoderSlot {
+        var prefillFns = [Int: InferenceFunction]()
+        var prefillBufs = [Int: DecoderSlot.PrefillBuffers]()
+        for q in [8, 16, 64, 128, 256] {
+            if let fn = try? model.loadFunction(named: "prefill_\(contextLength)_\(q)"),
+               case .ndArray(let xD) = fn.descriptor.inputDescriptor(of: "transformer_input"),
+               case .ndArray(let pD) = fn.descriptor.inputDescriptor(of: "position_ids"),
+               case .ndArray(let sD) = fn.descriptor.inputDescriptor(of: "in_step") {
+                let tD: NDArrayDescriptor? = {
+                    if case .ndArray(let d) = fn.descriptor.inputDescriptor(of: "target_pos_f16") { return d }
+                    return nil
+                }()
+                let mD: NDArrayDescriptor? = {
+                    if case .ndArray(let d) = fn.descriptor.inputDescriptor(of: "causal_mask") { return d }
+                    return nil
+                }()
+                prefillFns[q] = fn
+                prefillBufs[q] = DecoderSlot.PrefillBuffers(
+                    x: NDArray(descriptor: xD),
+                    pos: NDArray(descriptor: pD),
+                    step: NDArray(descriptor: sD),
+                    targetPos: tD.map { NDArray(descriptor: $0) },
+                    mask: mD.map { NDArray(descriptor: $0) }
+                )
+            }
+        }
+
         var exts = [Int: InferenceFunction]()
+        var extBufs = [Int: DecoderSlot.PrefillBuffers]()
         for q in [8, 16, 64] {
             if let fn = try? model.loadFunction(named: "extend_\(contextLength)_\(q)") {
                 exts[q] = fn
+                if case .ndArray(let xD) = fn.descriptor.inputDescriptor(of: "transformer_input"),
+                   case .ndArray(let pD) = fn.descriptor.inputDescriptor(of: "position_ids"),
+                   case .ndArray(let sD) = fn.descriptor.inputDescriptor(of: "in_step") {
+                    let tD: NDArrayDescriptor? = {
+                        if case .ndArray(let d) = fn.descriptor.inputDescriptor(of: "target_pos_f16") { return d }
+                        return nil
+                    }()
+                    let mD: NDArrayDescriptor? = {
+                        if case .ndArray(let d) = fn.descriptor.inputDescriptor(of: "causal_mask") { return d }
+                        return nil
+                    }()
+                    extBufs[q] = DecoderSlot.PrefillBuffers(
+                        x: NDArray(descriptor: xD),
+                        pos: NDArray(descriptor: pD),
+                        step: NDArray(descriptor: sD),
+                        targetPos: tD.map { NDArray(descriptor: $0) },
+                        mask: mD.map { NDArray(descriptor: $0) }
+                    )
+                }
             }
         }
         guard let ext8 = exts[8],
@@ -470,6 +587,7 @@ public actor MossCoreAIEngine {
         }
 
         let isFused: Bool
+        let exportsTopK: Bool
         let lmHeadFn: InferenceFunction?
         let decTargetPos: NDArray?
         let decMask: NDArray?
@@ -477,6 +595,7 @@ public actor MossCoreAIEngine {
         if case .ndArray(let targetPosDesc8) = ext8.descriptor.inputDescriptor(of: "target_pos_f16"),
            ext8.descriptor.outputDescriptor(of: "next_token_pair") != nil {
             isFused = true
+            exportsTopK = ext8.descriptor.outputDescriptor(of: "next_token_topk") != nil
             lmHeadFn = nil
             decTargetPos = NDArray(descriptor: targetPosDesc8)
             decMask = nil
@@ -498,6 +617,7 @@ public actor MossCoreAIEngine {
                 throw MossASRError.missingEntrypoint("Incomplete legacy decoder causal_mask/lm_head descriptors.")
             }
             isFused = false
+            exportsTopK = false
             lmHeadFn = lmHead
             decTargetPos = nil
             decMask = NDArray(descriptor: maskDesc8)
@@ -506,9 +626,13 @@ public actor MossCoreAIEngine {
 
         return DecoderSlot(
             model: model,
+            prefillFns: prefillFns,
+            prefillBufs: prefillBufs,
             extendFns: exts,
+            extendBufs: extBufs,
             lmHeadFn: lmHeadFn,
             isFusedDecode: isFused,
+            exportsTopK: exportsTopK,
             kCache: NDArray(descriptor: kDesc),
             vCache: NDArray(descriptor: vDesc),
             kBytes: kDesc.minimumByteCount,
@@ -529,6 +653,8 @@ public actor MossCoreAIEngine {
         initialEncoderSlot: EncoderSlot,
         initialDecoderSlot: DecoderSlot?,
         isFusedDecode: Bool,
+        isSplitPrefill: Bool,
+        exportsTopK: Bool,
         cacheHit: Bool,
         embedder: MossMappedEmbeddings,
         tokenizer: MossTokenizer,
@@ -541,6 +667,8 @@ public actor MossCoreAIEngine {
         self.encoderSlot = initialEncoderSlot
         self.decoderSlot = initialDecoderSlot
         self.isFusedDecode = isFusedDecode
+        self.isSplitPrefill = isSplitPrefill
+        self.exportsTopK = exportsTopK
         self.cacheHit = cacheHit
         self.embedder = embedder
         self.tokenizer = tokenizer
@@ -612,9 +740,10 @@ public actor MossCoreAIEngine {
 
             var rawText = ""
             var totalTokens = 0
+            var lowConfidenceHints = [MossTokenCandidate]()
             if let encoded {
                 let decSlot = try await ensureDecoderSlot()
-                let genTokens = try await runDecoder(
+                let decoded = try await runDecoder(
                     decoder: decSlot,
                     promptIDs: encoded.promptIDs,
                     audioEmbeds: encoded.audioEmbeds,
@@ -622,9 +751,10 @@ public actor MossCoreAIEngine {
                     maxNewTokensCap: encoded.tokenBudget,
                     enableLoopGuard: options.enableLoopGuard
                 )
-                rawText = tokenizer.decode(genTokens, skipSpecialTokens: true)
+                rawText = tokenizer.decode(decoded.tokens, skipSpecialTokens: true)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                totalTokens = genTokens.count
+                totalTokens = decoded.tokens.count
+                lowConfidenceHints = decoded.lowConfidence
             }
 
             let combinedDuration = Double(bridge.combinedPCM.count) / Double(MossWhisperMel.sampleRate)
@@ -660,7 +790,8 @@ public actor MossCoreAIEngine {
                         tokenCount: totalTokens,
                         audioSeconds: totalAudioSec,
                         anchorMappedSpeakerIDs: resolved.anchorMappedSpeakerIDs,
-                        didApplyAnchorBridge: resolved.didApplyBridge
+                        didApplyAnchorBridge: resolved.didApplyBridge,
+                        lowConfidenceHints: lowConfidenceHints
                     )
                 }
             }
@@ -712,6 +843,7 @@ public actor MossCoreAIEngine {
         var allSegments = [MossTranscriptSegment]()
         var rawOutputs = [String]()
         var totalTokens = 0
+        var lowConfidenceHints = [MossTokenCandidate]()
         var windowSpeakerOffset = 0
         var anyFallback = false
 
@@ -719,7 +851,7 @@ public actor MossCoreAIEngine {
             let decSlot = try await ensureDecoderSlot()
             for encoded in encodedWindows {
                 try Task.checkCancellation()
-                let genTokens = try await runDecoder(
+                let decoded = try await runDecoder(
                     decoder: decSlot,
                     promptIDs: encoded.promptIDs,
                     audioEmbeds: encoded.audioEmbeds,
@@ -727,6 +859,10 @@ public actor MossCoreAIEngine {
                     maxNewTokensCap: encoded.tokenBudget,
                     enableLoopGuard: options.enableLoopGuard
                 )
+                let genTokens = decoded.tokens
+                if !decoded.lowConfidence.isEmpty && lowConfidenceHints.count < 16 {
+                    lowConfidenceHints.append(contentsOf: decoded.lowConfidence.prefix(16 - lowConfidenceHints.count))
+                }
                 let rawText = tokenizer.decode(genTokens, skipSpecialTokens: true)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 totalTokens += genTokens.count
@@ -787,7 +923,8 @@ public actor MossCoreAIEngine {
             usedFallback: anyFallback && compactSegments.allSatisfy(\.speaker.isEmpty),
             latencyMs: ms,
             tokenCount: totalTokens,
-            audioSeconds: totalAudioSec
+            audioSeconds: totalAudioSec,
+            lowConfidenceHints: lowConfidenceHints
         )
     }
 
@@ -838,7 +975,7 @@ public actor MossCoreAIEngine {
         totalAudioTokens: Int,
         maxNewTokensCap: Int,
         enableLoopGuard: Bool
-    ) async throws -> [Int32] {
+    ) async throws -> (tokens: [Int32], lowConfidence: [MossTokenCandidate]) {
         let L = promptIDs.count
         guard L < contextLength - 8 else {
             throw MossASRError.contextLengthExceeded(promptTokens: L, contextLength: contextLength)
@@ -862,12 +999,88 @@ public actor MossCoreAIEngine {
             }
         }
 
-        // 3. Reset KV cache and prefill in aligned 64 -> 16 -> 8 chunks
+        // 3. Reset KV cache and prefill:
+        //    - v2 split-prefill bundles run all non-final aligned chunks via backbone-only `prefill_{ctx}_{128,64,16,8}`
+        //      (skipping redundant 151k-vocab `lm_head` + argmax), leaving the final `1...8` tokens for fused `extend_{ctx}_8`.
+        //    - v1 bundles seamlessly fall back to `extend_{ctx}_{64,16,8}` with pre-allocated reusable buffers.
         zeroStates(decoder)
         var offset = 0
         var lastHidden: NDArray?
         var lastRow = 0
         var firstFusedTok: Int32?
+        var rawTopKEvents = [RawTopKEvent]()
+        rawTopKEvents.reserveCapacity(32)
+
+        func writePrefillInputs(
+            into bufs: inout DecoderSlot.PrefillBuffers,
+            q: Int,
+            take: Int,
+            at stepOffset: Int
+        ) {
+            bufs.x.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, strides in
+                let rS = strides[1], cS = strides[3]
+                promptEmbeds.withUnsafeBufferPointer { srcBuf in
+                    let srcBase = srcBuf.baseAddress!
+                    for r in 0..<q {
+                        let rowPtr = dst + r &* rS
+                        if r < take {
+                            let s = srcBase + (stepOffset + r) * hiddenSize
+                            if cS == 1 { rowPtr.update(from: s, count: hiddenSize) }
+                            else { for d in 0..<hiddenSize { rowPtr[d &* cS] = s[d] } }
+                        } else {
+                            if cS == 1 { memset(rowPtr, 0, hiddenSize * 2) }
+                            else { for d in 0..<hiddenSize { rowPtr[d &* cS] = 0 } }
+                        }
+                    }
+                }
+            }
+            bufs.pos.mutableView(as: UInt16.self).withUnsafeMutablePointer { dst, _, _ in
+                for r in 0..<q { dst[r] = UInt16(min(stepOffset + r, contextLength - 1)) }
+            }
+            bufs.step.mutableView(as: Int32.self).withUnsafeMutablePointer { dst, _, _ in
+                dst[0] = Int32(stepOffset)
+            }
+            if var targetPos = bufs.targetPos {
+                targetPos.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, _ in
+                    dst[0] = Float16(stepOffset + take - 1)
+                }
+                bufs.targetPos = targetPos
+            }
+        }
+
+        if decoder.isFusedDecode && !decoder.prefillFns.isEmpty {
+            while L - offset > 8 {
+                try Task.checkCancellation()
+                let rem = L - offset
+                guard let q = decoder.prefillSortedQ.first(where: { rem > $0 }),
+                      let fn = decoder.prefillFns[q],
+                      var bufs = decoder.prefillBufs[q] else {
+                    break
+                }
+                writePrefillInputs(into: &bufs, q: q, take: q, at: offset)
+                decoder.prefillBufs[q] = bufs
+
+                var states = InferenceFunction.MutableViews()
+                states.insert(&decoder.kCache, for: "key_cache")
+                states.insert(&decoder.vCache, for: "value_cache")
+
+                var inputs: [String: NDArray] = [
+                    "transformer_input": bufs.x,
+                    "position_ids": bufs.pos,
+                    "in_step": bufs.step,
+                ]
+                if let targetPos = bufs.targetPos {
+                    inputs["target_pos_f16"] = targetPos
+                } else if var maskArr = bufs.mask {
+                    fillMask(&maskArr, alignedStep: offset, validQ: q)
+                    bufs.mask = maskArr
+                    decoder.prefillBufs[q] = bufs
+                    inputs["causal_mask"] = maskArr
+                }
+                _ = try await fn.run(inputs: inputs, states: consume states)
+                offset += q
+            }
+        }
 
         while offset < L {
             try Task.checkCancellation()
@@ -879,56 +1092,25 @@ public actor MossCoreAIEngine {
             let take = min(rem, q)
             let fn = decoder.extendFns[q]!
 
-            guard case .ndArray(let xDesc) = fn.descriptor.inputDescriptor(of: "transformer_input"),
-                  case .ndArray(let posDesc) = fn.descriptor.inputDescriptor(of: "position_ids"),
-                  case .ndArray(let stepDesc) = fn.descriptor.inputDescriptor(of: "in_step") else {
+            guard var bufs = decoder.extendBufs[q] else {
                 throw MossASRError.missingEntrypoint("Invalid extend_\(contextLength)_\(q) descriptors.")
             }
-
-            var xArr = NDArray(descriptor: xDesc)
-            xArr.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, strides in
-                let rS = strides[1], cS = strides[3]
-                promptEmbeds.withUnsafeBufferPointer { srcBuf in
-                    let srcBase = srcBuf.baseAddress!
-                    for r in 0..<q {
-                        let rowPtr = dst + r &* rS
-                        if r < take {
-                            let s = srcBase + (offset + r) * hiddenSize
-                            if cS == 1 { rowPtr.update(from: s, count: hiddenSize) }
-                            else { for d in 0..<hiddenSize { rowPtr[d &* cS] = s[d] } }
-                        } else {
-                            if cS == 1 { memset(rowPtr, 0, hiddenSize * 2) }
-                            else { for d in 0..<hiddenSize { rowPtr[d &* cS] = 0 } }
-                        }
-                    }
-                }
-            }
-            var posArr = NDArray(descriptor: posDesc)
-            posArr.mutableView(as: UInt16.self).withUnsafeMutablePointer { dst, _, _ in
-                for r in 0..<q { dst[r] = UInt16(min(offset + r, contextLength - 1)) }
-            }
-            var stepArr = NDArray(descriptor: stepDesc)
-            stepArr.mutableView(as: Int32.self).withUnsafeMutablePointer { dst, _, _ in
-                dst[0] = Int32(offset)
-            }
+            writePrefillInputs(into: &bufs, q: q, take: take, at: offset)
+            decoder.extendBufs[q] = bufs
 
             var states = InferenceFunction.MutableViews()
             states.insert(&decoder.kCache, for: "key_cache")
             states.insert(&decoder.vCache, for: "value_cache")
 
             if decoder.isFusedDecode {
-                guard case .ndArray(let targetPosDesc) = fn.descriptor.inputDescriptor(of: "target_pos_f16") else {
+                guard let targetPosArr = bufs.targetPos else {
                     throw MossASRError.missingEntrypoint("Missing target_pos_f16 descriptor on extend_\(contextLength)_\(q).")
-                }
-                var targetPosArr = NDArray(descriptor: targetPosDesc)
-                targetPosArr.mutableView(as: Float16.self).withUnsafeMutablePointer { dst, _, _ in
-                    dst[0] = Float16(offset + take - 1)
                 }
                 var outs = try await fn.run(
                     inputs: [
-                        "transformer_input": xArr,
-                        "position_ids": posArr,
-                        "in_step": stepArr,
+                        "transformer_input": bufs.x,
+                        "position_ids": bufs.pos,
+                        "in_step": bufs.step,
                         "target_pos_f16": targetPosArr,
                     ],
                     states: consume states
@@ -939,18 +1121,22 @@ public actor MossCoreAIEngine {
                         throw MossASRError.inferenceFailed("Fused decoder did not return next_token_pair.")
                     }
                     firstFusedTok = decodeTokenPair(pair)
+                    if decoder.exportsTopK, let topkArr = outs.remove("next_token_topk")?.ndArray {
+                        collectRawTopKIfUncertain(topkArr, tokenOffset: 0, into: &rawTopKEvents)
+                    }
                 }
             } else {
-                guard case .ndArray(let maskDesc) = fn.descriptor.inputDescriptor(of: "causal_mask") else {
+                guard var maskArr = bufs.mask else {
                     throw MossASRError.missingEntrypoint("Invalid extend_\(contextLength)_\(q) causal_mask descriptor.")
                 }
-                var maskArr = NDArray(descriptor: maskDesc)
                 fillMask(&maskArr, alignedStep: offset, validQ: take)
+                bufs.mask = maskArr
+                decoder.extendBufs[q] = bufs
                 var outs = try await fn.run(
                     inputs: [
-                        "transformer_input": xArr,
-                        "position_ids": posArr,
-                        "in_step": stepArr,
+                        "transformer_input": bufs.x,
+                        "position_ids": bufs.pos,
+                        "in_step": bufs.step,
                         "causal_mask": maskArr,
                     ],
                     states: consume states
@@ -965,10 +1151,10 @@ public actor MossCoreAIEngine {
 
         var nextTok: Int32
         if decoder.isFusedDecode {
-            guard let tok = firstFusedTok else { return [] }
+            guard let tok = firstFusedTok else { return ([], []) }
             nextTok = tok
         } else {
-            guard let firstHidden = lastHidden else { return [] }
+            guard let firstHidden = lastHidden else { return ([], []) }
             nextTok = try await runLMHead(decoder: decoder, from: firstHidden, rowIndex: lastRow)
         }
 
@@ -995,6 +1181,9 @@ public actor MossCoreAIEngine {
         var curPos = L
         var decMaskAligned = -1
         var decMaskValidQ = 0
+        var streamLoopGuard = MossTranscriptAdapter.StreamingLoopGuard()
+        var loopPendingUTF8 = [UInt8]()
+        var loopFedIndex = 0
 
         while !eosTokenIDs.contains(nextTok) && genTokens.count < maxNewTokens && curPos < contextLength - 1 {
             try Task.checkCancellation()
@@ -1005,9 +1194,14 @@ public actor MossCoreAIEngine {
                 break
             }
 
-            if enableLoopGuard && genTokens.count >= 48 && genTokens.count % 24 == 0 {
-                let decodedPrefix = tokenizer.decode(genTokens, skipSpecialTokens: true)
-                if MossTranscriptAdapter.hasHallucinationLoop(in: decodedPrefix) {
+            if enableLoopGuard && genTokens.count - loopFedIndex >= 8 {
+                let delta = tokenizer.decodeIncremental(
+                    genTokens[loopFedIndex..<genTokens.count],
+                    pendingBytes: &loopPendingUTF8,
+                    skipSpecialTokens: true
+                )
+                loopFedIndex = genTokens.count
+                if !delta.isEmpty && streamLoopGuard.feed(delta) {
                     break
                 }
             }
@@ -1053,6 +1247,9 @@ public actor MossCoreAIEngine {
                     throw MossASRError.inferenceFailed("Fused decoder did not return next_token_pair.")
                 }
                 nextTok = decodeTokenPair(pair)
+                if decoder.exportsTopK, let topkArr = outs.remove("next_token_topk")?.ndArray {
+                    collectRawTopKIfUncertain(topkArr, tokenOffset: genTokens.count, into: &rawTopKEvents)
+                }
             } else if var maskBuf = decoder.decMask {
                 if decMaskAligned == aligned && decMaskValidQ == slot {
                     unmaskDecodeColumn(&maskBuf, query: slot, alignedStep: aligned)
@@ -1081,7 +1278,11 @@ public actor MossCoreAIEngine {
             curPos += 1
         }
 
-        return genTokens
+        let lowConfidenceOut = buildContextAwareTopKHints(
+            genTokens: genTokens,
+            rawEvents: rawTopKEvents
+        )
+        return (genTokens, lowConfidenceOut)
     }
 
     // MARK: - Tensor Helpers
@@ -1242,6 +1443,146 @@ public actor MossCoreAIEngine {
         guard block >= 0, block < maxBlocks, inner >= 0, inner < argmaxBlockSize else { return 0 }
         let idx = block * argmaxBlockSize + inner
         return idx < vocabSize ? Int32(idx) : 0
+    }
+
+    private func decodeTokenTopK(_ topk: NDArray) -> [(id: Int32, prob: Float)] {
+        var out = [(id: Int32, prob: Float)]()
+        let maxBlocks = (vocabSize + argmaxBlockSize - 1) / argmaxBlockSize
+        topk.view(as: Float16.self).withUnsafePointer { ptr, shape, strides in
+            let channels = shape.count > 1 ? shape[1] : (shape.count > 0 ? shape[0] : 0)
+            let k = channels / 3
+            guard k > 0 else { return }
+            let s1 = strides.count > 1 ? strides[1] : 1
+            out.reserveCapacity(k)
+            for rank in 0..<k {
+                let base = rank * 3
+                let block = Int(Float(ptr[base &* s1]).rounded())
+                let inner = Int(Float(ptr[(base + 1) &* s1]).rounded())
+                let prob = Float(ptr[(base + 2) &* s1])
+                guard block >= 0, block < maxBlocks, inner >= 0, inner < argmaxBlockSize, prob.isFinite else { continue }
+                let idx = block * argmaxBlockSize + inner
+                guard idx >= 0, idx < vocabSize else { continue }
+                out.append((Int32(idx), max(0, min(1, prob))))
+            }
+        }
+        return out
+    }
+
+    private struct RawTopKEvent {
+        let tokenOffset: Int
+        let chosenID: Int32
+        let prob: Float
+        let alternatives: [(id: Int32, prob: Float)]
+    }
+
+    private func collectRawTopKIfUncertain(
+        _ topkArr: NDArray,
+        tokenOffset: Int,
+        into events: inout [RawTopKEvent]
+    ) {
+        guard events.count < 48 else { return }
+        let entries = decodeTokenTopK(topkArr)
+        guard let first = entries.first, first.prob < 0.75, !eosTokenIDs.contains(first.id) else { return }
+        let alts = entries.dropFirst().filter { $0.prob >= 0.08 && !eosTokenIDs.contains($0.id) }
+        guard !alts.isEmpty else { return }
+        events.append(RawTopKEvent(tokenOffset: tokenOffset, chosenID: first.id, prob: first.prob, alternatives: alts))
+    }
+
+    /// Merges adjacent uncertain BPE subwords, excludes MOSS `[timestamp]`/`[Sxx]` metadata tags,
+    /// and attaches a brief surrounding spoken context window for downstream rescoring.
+    private func buildContextAwareTopKHints(
+        genTokens: [Int32],
+        rawEvents: [RawTopKEvent]
+    ) -> [MossTokenCandidate] {
+        guard !rawEvents.isEmpty, !genTokens.isEmpty else { return [] }
+
+        var insideBracket = [Bool](repeating: false, count: genTokens.count)
+        var inTag = false
+        for i in 0..<genTokens.count {
+            let piece = tokenizer.decode([genTokens[i]], skipSpecialTokens: true)
+            if piece.contains("[") { inTag = true }
+            insideBracket[i] = inTag
+            if piece.contains("]") { inTag = false }
+        }
+
+        let validEvents = rawEvents.filter { ev in
+            ev.tokenOffset >= 0 && ev.tokenOffset < genTokens.count && !insideBracket[ev.tokenOffset]
+        }
+        guard !validEvents.isEmpty else { return [] }
+
+        var groups: [[RawTopKEvent]] = []
+        for ev in validEvents {
+            if var last = groups.last, let prev = last.last, ev.tokenOffset - prev.tokenOffset <= 1 {
+                last.append(ev)
+                groups[groups.count - 1] = last
+            } else {
+                groups.append([ev])
+            }
+        }
+
+        var hints: [MossTokenCandidate] = []
+        hints.reserveCapacity(min(12, groups.count))
+
+        for group in groups {
+            guard hints.count < 12,
+                  let firstEv = group.first,
+                  let lastEv = group.last else { break }
+
+            let spanStart = firstEv.tokenOffset
+            let spanEnd = min(genTokens.count - 1, lastEv.tokenOffset)
+            let spanIDs = Array(genTokens[spanStart...spanEnd])
+            let chosenText = tokenizer.decode(spanIDs, skipSpecialTokens: true)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !chosenText.isEmpty,
+                  chosenText.contains(where: { $0.isLetter || $0.isNumber }),
+                  !chosenText.contains("\u{FFFD}") else { continue }
+
+            let anchor = group.min(by: { $0.prob < $1.prob }) ?? firstEv
+            let anchorLocalIdx = anchor.tokenOffset - spanStart
+            var altCandidates: [MossTokenAlternative] = []
+            var seenAlts = Set<String>([chosenText.lowercased()])
+            for alt in anchor.alternatives {
+                var altSpan = spanIDs
+                if anchorLocalIdx >= 0 && anchorLocalIdx < altSpan.count {
+                    altSpan[anchorLocalIdx] = alt.id
+                }
+                let altText = tokenizer.decode(altSpan, skipSpecialTokens: true)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !altText.isEmpty,
+                      !altText.contains("\u{FFFD}"),
+                      seenAlts.insert(altText.lowercased()).inserted else { continue }
+                altCandidates.append(MossTokenAlternative(text: altText, probability: alt.prob))
+                if altCandidates.count >= 3 { break }
+            }
+            guard !altCandidates.isEmpty else { continue }
+
+            var leftStart = max(0, spanStart - 4)
+            while leftStart < spanStart && insideBracket[leftStart] { leftStart += 1 }
+            var rightEnd = min(genTokens.count - 1, spanEnd + 4)
+            while rightEnd > spanEnd && insideBracket[rightEnd] { rightEnd -= 1 }
+
+            let leftText = leftStart < spanStart
+                ? tokenizer.decode(Array(genTokens[leftStart..<spanStart]), skipSpecialTokens: true)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let rightText = spanEnd < rightEnd
+                ? tokenizer.decode(Array(genTokens[(spanEnd + 1)...rightEnd]), skipSpecialTokens: true)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let cleanLeft = String(leftText.suffix(6))
+            let cleanRight = String(rightText.prefix(6))
+            let snippet: String? = (cleanLeft.isEmpty && cleanRight.isEmpty)
+                ? nil
+                : "\(cleanLeft)\(chosenText)\(cleanRight)"
+
+            hints.append(MossTokenCandidate(
+                tokenText: chosenText,
+                probability: anchor.prob,
+                alternatives: altCandidates,
+                contextSnippet: snippet
+            ))
+        }
+        return hints
     }
 
     private func runLMHead(decoder: DecoderSlot, from hiddenOut: NDArray, rowIndex: Int) async throws -> Int32 {

@@ -157,34 +157,40 @@ public enum MossWhisperMel {
         let specCount = frameCount * nFreqs
         var realSpec = [Float](repeating: 0, count: specCount)
         var imagSpec = [Float](repeating: 0, count: specCount)
-        vDSP_mmul(
-            frames, 1,
-            basis.cosT, 1,
-            &realSpec, 1,
-            vDSP_Length(frameCount), vDSP_Length(nFreqs), vDSP_Length(nFFT)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            Int32(frameCount), Int32(nFreqs), Int32(nFFT),
+            1.0,
+            frames, Int32(nFFT),
+            basis.cosT, Int32(nFreqs),
+            0.0,
+            &realSpec, Int32(nFreqs)
         )
-        vDSP_mmul(
-            frames, 1,
-            basis.sinT, 1,
-            &imagSpec, 1,
-            vDSP_Length(frameCount), vDSP_Length(nFreqs), vDSP_Length(nFFT)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            Int32(frameCount), Int32(nFreqs), Int32(nFFT),
+            1.0,
+            frames, Int32(nFFT),
+            basis.sinT, Int32(nFreqs),
+            0.0,
+            &imagSpec, Int32(nFreqs)
         )
 
-        var powerSpec = [Float](repeating: 0, count: specCount)
+        // Compute power spectrogram [frameCount, 201] in-place inside realSpec (no transpose allocation).
         vDSP_vsq(realSpec, 1, &realSpec, 1, vDSP_Length(specCount))
         vDSP_vsq(imagSpec, 1, &imagSpec, 1, vDSP_Length(specCount))
-        vDSP_vadd(realSpec, 1, imagSpec, 1, &powerSpec, 1, vDSP_Length(specCount))
-
-        var powerSpecT = [Float](repeating: 0, count: specCount)
-        vDSP_mtrans(powerSpec, 1, &powerSpecT, 1, vDSP_Length(nFreqs), vDSP_Length(frameCount))
+        vDSP_vadd(realSpec, 1, imagSpec, 1, &realSpec, 1, vDSP_Length(specCount))
 
         let melCount = nMels * frameCount
         var mel = [Float](repeating: 0, count: melCount)
-        vDSP_mmul(
-            basis.filterbank80, 1,
-            powerSpecT, 1,
-            &mel, 1,
-            vDSP_Length(nMels), vDSP_Length(frameCount), vDSP_Length(nFreqs)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            Int32(nMels), Int32(frameCount), Int32(nFreqs),
+            1.0,
+            basis.filterbank80, Int32(nFreqs),
+            realSpec, Int32(nFreqs),
+            0.0,
+            &mel, Int32(frameCount)
         )
 
         // Whisper log10 normalization: clamp(>= 1e-10) -> log10 -> max(x, maxVal - 8) -> (x + 4) / 4
@@ -233,9 +239,7 @@ public enum MossWhisperMel {
             let (mel, frameCount) = computeLogMel(pcm16k: padded)
             precondition(frameCount == chunkFrames && mel.count == nMels * chunkFrames)
             var packed = [Float16](repeating: 0, count: mel.count)
-            for i in 0..<mel.count {
-                packed[i] = Float16(mel[i])
-            }
+            Self.convertFloat32ToFloat16(mel, into: &packed)
             chunks.append(EncodedChunk(melFeatures: packed, validTokens: validTok))
             start += chunkSamples
         }
@@ -294,5 +298,32 @@ public enum MossWhisperMel {
             cursor = bestCut
         }
         return chunks
+    }
+
+    /// Hardware-vectorized Float32 -> Float16 conversion via Accelerate `vImageConvert_PlanarFtoPlanar16F`.
+    private static func convertFloat32ToFloat16(_ src: [Float], into dst: inout [Float16]) {
+        guard !src.isEmpty else { return }
+        src.withUnsafeBufferPointer { sBuf in
+            dst.withUnsafeMutableBufferPointer { dBuf in
+                guard let sBase = sBuf.baseAddress, let dBase = dBuf.baseAddress else { return }
+                let count = min(sBuf.count, dBuf.count)
+                var srcImg = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: sBase),
+                    height: 1,
+                    width: vImagePixelCount(count),
+                    rowBytes: count * MemoryLayout<Float>.stride
+                )
+                var dstImg = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(dBase),
+                    height: 1,
+                    width: vImagePixelCount(count),
+                    rowBytes: count * MemoryLayout<Float16>.stride
+                )
+                let err = vImageConvert_PlanarFtoPlanar16F(&srcImg, &dstImg, 0)
+                if err != kvImageNoError {
+                    for i in 0..<count { dBase[i] = Float16(sBase[i]) }
+                }
+            }
+        }
     }
 }

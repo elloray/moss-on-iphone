@@ -20,6 +20,9 @@ let package = Package(
     targets: [
         .target(
             name: "MossCoreAI",
+            cSettings: [
+                .define("ACCELERATE_NEW_LAPACK"),
+            ],
             linkerSettings: [
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),

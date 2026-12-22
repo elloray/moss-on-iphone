@@ -17,9 +17,11 @@ if [ "$context" != 1024 ] && [ "$context" != 2048 ] && [ "$context" != 4096 ]; t
     exit 2
 fi
 
-encoder_bits="${MOSS_ENCODER_BITS:-8}"
+encoder_bits="${MOSS_ENCODER_BITS:-6}"
 backbone_bits="${MOSS_BACKBONE_BITS:-6}"
+ffn_bits="${MOSS_FFN_BITS:-4}"
 lm_head_bits="${MOSS_LM_HEAD_BITS:-6}"
+export_topk="${MOSS_EXPORT_TOPK:-3}"
 workers="${MOSS_EXPORT_WORKERS:-4}"
 
 apple="${COREAI_MODELS_DIR:-$repo/build/deps/coreai-models-$apple_rev}"
@@ -61,7 +63,9 @@ fi
             --context "$context" \
             --encoder-bits "$encoder_bits" \
             --backbone-bits "$backbone_bits" \
+            --ffn-bits "$ffn_bits" \
             --lm-head-bits "$lm_head_bits" \
+            --export-topk "$export_topk" \
             --workers "$workers"
     else
         env -u VIRTUAL_ENV uv run --frozen --no-dev python -u \
@@ -73,7 +77,9 @@ fi
             --context "$context" \
             --encoder-bits "$encoder_bits" \
             --backbone-bits "$backbone_bits" \
+            --ffn-bits "$ffn_bits" \
             --lm-head-bits "$lm_head_bits" \
+            --export-topk "$export_topk" \
             --workers "$workers"
     fi
 )

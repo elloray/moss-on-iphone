@@ -10,6 +10,7 @@ struct MossCLI {
         var englishPrompt = false
         var rawOutput = false
         var staggered = false
+        var showTopK = false
 
         var i = 0
         while i < args.count {
@@ -23,6 +24,8 @@ struct MossCLI {
                 rawOutput = true
             case "--staggered":
                 staggered = true
+            case "--topk":
+                showTopK = true
             case "--help", "-h":
                 printUsage()
                 return
@@ -51,7 +54,7 @@ struct MossCLI {
             }
             let loadDur = loadT0.duration(to: .now)
             let loadMs = Int(loadDur.components.seconds * 1000) + Int(loadDur.components.attoseconds / 1_000_000_000_000_000)
-            fputs("[ready] cacheHit=\(engine.cacheHit) fused=\(engine.isFusedDecode) staggered=\(engine.isStaggeredComponents) loadMs=\(loadMs) ctx=\(engine.contextLength)\n", stderr)
+            fputs("[ready] cacheHit=\(engine.cacheHit) fused=\(engine.isFusedDecode) splitPrefill=\(engine.isSplitPrefill) topK=\(engine.exportsTopK) staggered=\(engine.isStaggeredComponents) loadMs=\(loadMs) ctx=\(engine.contextLength)\n", stderr)
 
             let options = MossTranscribeOptions(preferChinesePrompt: !englishPrompt)
             for path in audioPaths {
@@ -73,6 +76,16 @@ struct MossCLI {
                         print(String(format: "[%06.2f-%06.2f][%@] %@", seg.start, seg.end, spk, seg.text))
                     }
                 }
+                if showTopK && !result.lowConfidenceHints.isEmpty {
+                    fputs("[topk] \(result.lowConfidenceHints.count) low-confidence acoustic candidates:\n", stderr)
+                    for hint in result.lowConfidenceHints {
+                        let alts = hint.alternatives
+                            .map { String(format: "%@(%.2f)", $0.text, $0.probability) }
+                            .joined(separator: ", ")
+                        let ctx = hint.contextSnippet.map { " | context=\"\($0)\"" } ?? ""
+                        fputs(String(format: "  - \"%@\" (p=%.2f) -> %@%@\n", hint.tokenText, hint.probability, alts, ctx), stderr)
+                    }
+                }
             }
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
@@ -87,13 +100,14 @@ struct MossCLI {
     private static func printUsage() {
         fputs(
             """
-            Usage: moss-cli --model <moss-bundle-dir> [--en] [--raw] [--staggered] <audio1.wav|m4a|caf> [...]
+            Usage: moss-cli --model <moss-bundle-dir> [--en] [--raw] [--staggered] [--topk] <audio1.wav|m4a|caf> [...]
 
             Options:
               -m, --model <dir>   Path to exported/downloaded MOSS-Transcribe-Diarize Core AI bundle
               --en                Use canonical English instruction prompt (default: Chinese)
               --raw               Print raw [start][Sxx]text[end] decoder output
               --staggered         Load encoder & decoder one at a time (~350-450 MiB lower peak RAM)
+              --topk              Print low-confidence ANE Top-K acoustic alternatives (v2 bundles)
               -h, --help          Show this help
 
             """,

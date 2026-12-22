@@ -1,9 +1,37 @@
 import Foundation
+import os
 
 /// Pure-Swift, 100% offline Byte-Level BPE tokenizer reading HuggingFace `tokenizer.json`
 /// for MOSS-Transcribe-Diarize (Qwen3 vocab + merges + added_tokens + NFC + GPT-2 regex).
 /// Runs identically on iOS Device, iOS Simulator, and macOS with zero third-party dependencies.
 public final class MossTokenizer: @unchecked Sendable {
+    private struct CacheKey: Hashable {
+        let path: String
+        let size: Int64
+        let mtime: TimeInterval
+    }
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: [CacheKey: MossTokenizer]())
+
+    /// Returns a process-cached tokenizer for `tokenizerJSONURL`, avoiding re-parsing the ~11 MB
+    /// `tokenizer.json` (151k vocab + 151k BPE merges + regex) across repeated engine loads.
+    public static func cached(tokenizerJSONURL: URL) throws -> MossTokenizer {
+        let standardized = tokenizerJSONURL.standardizedFileURL
+        let attrs = try? FileManager.default.attributesOfItem(atPath: standardized.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let key = CacheKey(path: standardized.path, size: size, mtime: mtime)
+        if let hit = cacheLock.withLock({ $0[key] }) {
+            return hit
+        }
+        let created = try MossTokenizer(tokenizerJSONURL: standardized)
+        cacheLock.withLock { store in
+            if store.count >= 2 {
+                store.removeAll(keepingCapacity: true)
+            }
+            store[key] = created
+        }
+        return created
+    }
     private let vocab: [String: Int32]
     private let idToToken: [Int32: String]
     private let mergeRanks: [String: Int]
@@ -272,6 +300,67 @@ public final class MossTokenizer: @unchecked Sendable {
         }
         flushBytes()
         return result
+    }
+
+    /// Streaming incremental decoder that preserves incomplete trailing UTF-8 bytes in `pendingBytes`
+    /// across calls so decode-time loop guards run in O(1) per token instead of O(N^2) prefix re-decoding.
+    public func decodeIncremental(
+        _ ids: ArraySlice<Int32>,
+        pendingBytes: inout [UInt8],
+        skipSpecialTokens: Bool = true
+    ) -> String {
+        guard !ids.isEmpty else { return "" }
+        var result = ""
+        func flushCompleteUTF8() {
+            guard !pendingBytes.isEmpty else { return }
+            let tailStart = incompleteUTF8TailStart(in: pendingBytes)
+            if tailStart > 0 {
+                result += String(decoding: pendingBytes[..<tailStart], as: UTF8.self)
+                pendingBytes.removeFirst(tailStart)
+            }
+        }
+        for id in ids {
+            if skipSpecialTokens && specialTokenIDs.contains(id) { continue }
+            guard let tok = idToToken[id] else { continue }
+            if addedTokens[tok] != nil {
+                flushCompleteUTF8()
+                pendingBytes.removeAll(keepingCapacity: true)
+                result += tok
+                continue
+            }
+            for scalar in tok.unicodeScalars {
+                if let b = unicodeToByte[scalar] {
+                    pendingBytes.append(b)
+                } else {
+                    flushCompleteUTF8()
+                    pendingBytes.removeAll(keepingCapacity: true)
+                    result.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        flushCompleteUTF8()
+        return result
+    }
+
+    private func incompleteUTF8TailStart(in bytes: [UInt8]) -> Int {
+        guard !bytes.isEmpty else { return 0 }
+        var idx = bytes.count - 1
+        var contCount = 0
+        while idx >= 0, (bytes[idx] & 0xC0) == 0x80, contCount < 3 {
+            contCount += 1
+            idx -= 1
+        }
+        guard idx >= 0 else { return 0 }
+        let lead = bytes[idx]
+        let expected: Int
+        switch lead {
+        case 0x00...0x7F: expected = 1
+        case 0xC2...0xDF: expected = 2
+        case 0xE0...0xEF: expected = 3
+        case 0xF0...0xF4: expected = 4
+        default: return bytes.count
+        }
+        return (bytes.count - idx < expected) ? idx : bytes.count
     }
 
     /// Builds exact MOSS-Transcribe-Diarize prompt token IDs, expanding `<|audio_pad|>` with

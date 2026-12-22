@@ -10,10 +10,16 @@ Produces a self-contained Core AI model bundle directory containing:
 """
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
+
+# Ensure venv tools (e.g. ninja for coreai_opt KMeans C++ JIT extension) are on PATH
+_venv_bin = str(Path(sys.executable).resolve().parent)
+if _venv_bin not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = _venv_bin + os.pathsep + os.environ.get("PATH", "")
 
 import torch
 import torch.nn as nn
@@ -373,6 +379,9 @@ def export_decoder_and_embeddings(
     backbone_bits: int,
     lm_head_bits: int,
     workers: int,
+    export_topk: int = 3,
+    ffn_bits: int = 0,
+    split_prefill: bool = True,
 ) -> dict:
     from coreai.authoring import AIProgram
     from coreai.authoring.types import AllocationType, HardwareConstraints
@@ -425,6 +434,51 @@ def export_decoder_and_embeddings(
         def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
             return self.lm_head(hidden_state)
 
+    class PrefillMossQwen3DecoderForiOS(nn.Module):
+        """100% ANE-placed backbone-only prefill graph (in-graph FP16 causal_mask + 28-layer KV cache write).
+
+        Shares the exact quantized `backbone` weights with `FusedMossQwen3DecoderForiOS` while completely
+        skipping the 151,936-vocab `lm_head` Conv2d (~117 MB weight read) and argmax/Top-K during non-final
+        prefill chunks (`q = 8, 16, 64, 128`). Returns a 2-byte anchor scalar to avoid hidden-state readback.
+        """
+
+        def __init__(self, backbone: nn.Module, max_ctx: int) -> None:
+            super().__init__()
+            assert max_ctx <= 2048, "FP16 exact integer causal mask requires max_ctx <= 2048"
+            self.backbone = backbone
+            self.register_buffer(
+                "k_f16",
+                torch.arange(max_ctx, dtype=torch.float16).view(1, max_ctx, 1, 1),
+                persistent=False,
+            )
+
+        def forward(
+            self,
+            transformer_input: torch.Tensor,
+            position_ids: torch.Tensor,
+            in_step: torch.Tensor,
+            target_pos_f16: torch.Tensor,
+            key_cache: torch.Tensor,
+            value_cache: torch.Tensor,
+        ) -> torch.Tensor:
+            pos_f16 = position_ids.to(torch.float16)
+            q_pos = pos_f16.unsqueeze(1).unsqueeze(2)
+            allowed = (self.k_f16 <= q_pos) & (q_pos <= target_pos_f16)
+            causal_mask = torch.where(
+                allowed,
+                torch.zeros((), dtype=torch.float16),
+                torch.full((), -40000.0, dtype=torch.float16),
+            )
+            hidden = self.backbone(
+                transformer_input,
+                position_ids,
+                in_step,
+                causal_mask,
+                key_cache,
+                value_cache,
+            )
+            return hidden[:, :1, :, :1]
+
     class FusedMossQwen3DecoderForiOS(nn.Module):
         """100% ANE-placed fused decode/prefill graph (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`).
 
@@ -445,6 +499,7 @@ def export_decoder_and_embeddings(
             lm_head_mod: nn.Module,
             max_ctx: int,
             vocab_size: int,
+            export_topk: int = 0,
         ) -> None:
             super().__init__()
             assert max_ctx <= 2048, "FP16 exact integer causal mask requires max_ctx <= 2048"
@@ -454,6 +509,7 @@ def export_decoder_and_embeddings(
             self.backbone = backbone
             self.lm_head_mod = lm_head_mod
             self.num_blocks = num_blocks
+            self.export_topk = max(0, int(export_topk))
             self.register_buffer(
                 "k_f16",
                 torch.arange(max_ctx, dtype=torch.float16).view(1, max_ctx, 1, 1),
@@ -507,7 +563,36 @@ def export_decoder_and_embeddings(
             block_one_hot = (self.block_idx_f16 == best_block).to(torch.float16)
             best_row = (grid * block_one_hot).sum(dim=1, keepdim=True)
             best_inner = torch.where(best_row == global_max, self.inner_idx_f16, sentinel).amin(dim=3, keepdim=True)
-            return torch.cat([best_block, best_inner], dim=1)
+            pair = torch.cat([best_block, best_inner], dim=1)
+            if self.export_topk <= 1:
+                return pair
+
+            # Pure-FP16 ANE top-k extraction (k triples of [block, inner, prob]) using masked amax passes
+            # plus FP16-overflow-safe shifted exp sum (scaled by 2^-4 = 0.0625 so denom <= 9,496 even on
+            # completely flat logits, strictly below FP16 max 65,504; ~18 bytes total readback for k=3).
+            shifted = (grid - global_max).clamp(min=-12.0, max=0.0)
+            scale_inv16 = torch.tensor(0.0625, dtype=torch.float16)
+            denom = (torch.exp(shifted) * scale_inv16).sum(dim=3, keepdim=True).sum(dim=1, keepdim=True)
+            neg_inf = torch.full((), -40000.0, dtype=torch.float16)
+            masked_grid = grid
+            topk_parts = []
+            cur_block = best_block
+            cur_inner = best_inner
+            cur_val = global_max
+            for rank in range(self.export_topk):
+                if rank > 0:
+                    b_max = masked_grid.amax(dim=3, keepdim=True)
+                    cur_val = b_max.amax(dim=1, keepdim=True)
+                    cur_block = torch.where(b_max == cur_val, self.block_idx_f16, sentinel).amin(dim=1, keepdim=True)
+                    b_oh = (self.block_idx_f16 == cur_block).to(torch.float16)
+                    b_row = (masked_grid * b_oh).sum(dim=1, keepdim=True)
+                    cur_inner = torch.where(b_row == cur_val, self.inner_idx_f16, sentinel).amin(dim=3, keepdim=True)
+                prob = (torch.exp((cur_val - global_max).clamp(min=-12.0, max=0.0)) * scale_inv16) / denom
+                topk_parts.extend([cur_block, cur_inner, prob])
+                if rank + 1 < self.export_topk:
+                    cell_mask = (self.block_idx_f16 == cur_block) & (self.inner_idx_f16 == cur_inner)
+                    masked_grid = torch.where(cell_mask, neg_inf, masked_grid)
+            return pair, torch.cat(topk_parts, dim=1)
 
     t0 = time.perf_counter()
     raw_cfg = json.loads((hf_dir / "config.json").read_text())
@@ -577,9 +662,28 @@ def export_decoder_and_embeddings(
     backbone.model.norm = nw_norm
     backbone.eval()
 
-    # 3. Palettize 28-layer Qwen3 backbone (default 6-bit KMeans matching Apple qwen3_1_7b_6bit.yaml)
+    # 3. Palettize 28-layer Qwen3 backbone (6-bit KMeans, with optional mixed-bit 4-bit middle-layer FFNs)
     pal_yaml = yaml.safe_load((coreai_models_dir / "models/qwen3/qwen3_1_7b_6bit.yaml").read_text())
     pal_yaml["kmeans_palettization_config"]["global_config"]["op_state_spec"]["weight"]["n_bits"] = backbone_bits
+    effective_ffn_bits = ffn_bits if (ffn_bits in (4, 6, 8) and ffn_bits != backbone_bits) else 0
+    if effective_ffn_bits:
+        # Keep edge layers (0, 1, 26, 27) and ALL attention projections at `backbone_bits`;
+        # compress middle-layer FFNs (layers 2..25, ~60% of backbone params) to `effective_ffn_bits` (g=8).
+        mid_layers = "|".join(str(i) for i in range(2, max(2, cfg.num_hidden_layers - 2)))
+        pal_yaml["kmeans_palettization_config"].setdefault("module_name_configs", {})[
+            rf"model\.layers\.({mid_layers})\.mlp\.(gate_proj|up_proj|down_proj)"
+        ] = {
+            "op_state_spec": {
+                "weight": {
+                    "n_bits": effective_ffn_bits,
+                    "granularity": {
+                        "type": "per_grouped_channel",
+                        "axis": 0,
+                        "group_size": 8,
+                    },
+                }
+            }
+        }
     pal_cfg = KMeansPalettizerConfig.from_dict(pal_yaml)
 
     q_trace = 8
@@ -592,7 +696,8 @@ def export_decoder_and_embeddings(
     ref_k = torch.zeros(cfg.num_hidden_layers, 1, kv_dim, 1, max_ctx, dtype=torch.float16)
     ref_v = ref_k.clone()
 
-    print(f"Palettizing 28-layer MOSS decoder backbone ({backbone_bits}-bit KMeans, hidden={hidden}, ctx={max_ctx})...", flush=True)
+    ffn_tag = f"+ffn{effective_ffn_bits}b" if effective_ffn_bits else ""
+    print(f"Palettizing 28-layer MOSS decoder backbone ({backbone_bits}-bit{ffn_tag} KMeans, hidden={hidden}, ctx={max_ctx})...", flush=True)
     pal = KMeansPalettizer(backbone, pal_cfg)
     prepared = pal.prepare(example_inputs=(ref_x, ref_pos, ref_step, ref_mask, ref_k, ref_v), num_workers=workers)
     backbone = pal.finalize(prepared, backend=ExportBackend.CoreAI).eval()
@@ -628,6 +733,7 @@ def export_decoder_and_embeddings(
     # For max_ctx <= 2048 (default), fuse in-graph FP16 causal_mask + backbone + slot selection +
     # single-row lm_head + two-stage FP16 ANE argmax into a single 100%-ANE `extend` entrypoint.
     use_fused_decode = max_ctx <= 2048 and cfg.vocab_size % FusedMossQwen3DecoderForiOS.ARGMAX_BLOCK_SIZE == 0
+    use_split_prefill = use_fused_decode and split_prefill
     decomp_table = torch.export.default_decompositions()
     decomp_table.pop(torch.ops.aten.silu.default)
     decomp_table.pop(torch.ops.aten.silu.out)
@@ -636,7 +742,9 @@ def export_decoder_and_embeddings(
     register_custom_torch_lowering(converter)
 
     if use_fused_decode:
-        fused_decoder = FusedMossQwen3DecoderForiOS(backbone, lm_head_mod, max_ctx, cfg.vocab_size).to(torch.float16).eval()
+        fused_decoder = FusedMossQwen3DecoderForiOS(
+            backbone, lm_head_mod, max_ctx, cfg.vocab_size, export_topk=export_topk
+        ).to(torch.float16).eval()
         ref_target_pos = torch.zeros(1, 1, 1, 1, dtype=torch.float16)
         with torch.no_grad():
             fused_prog = torch.export.export(
@@ -661,6 +769,7 @@ def export_decoder_and_embeddings(
             ).run_decompositions(decomp_table)
             remove_functionalization(fused_prog)
 
+        out_names = ["next_token_pair", "next_token_topk"] if export_topk > 0 else ["next_token_pair"]
         converter.add_exported_program(
             fused_prog,
             input_names=[
@@ -670,9 +779,45 @@ def export_decoder_and_embeddings(
                 "target_pos_f16",
             ],
             state_names=[KEY_CACHE_INPUT_NAME, VALUE_CACHE_INPUT_NAME],
-            output_names=["next_token_pair"],
+            output_names=out_names,
             entrypoint_name="extend",
         )
+        if use_split_prefill:
+            prefill_decoder = PrefillMossQwen3DecoderForiOS(backbone, max_ctx).to(torch.float16).eval()
+            with torch.no_grad():
+                prefill_prog = torch.export.export(
+                    prefill_decoder,
+                    args=(),
+                    kwargs={
+                        "transformer_input": ref_x,
+                        "position_ids": ref_pos,
+                        "in_step": ref_step,
+                        "target_pos_f16": ref_target_pos,
+                        "key_cache": ref_k,
+                        "value_cache": ref_v,
+                    },
+                    dynamic_shapes={
+                        "transformer_input": {1: seq_len_dim},
+                        "position_ids": {1: seq_len_dim},
+                        "in_step": None,
+                        "target_pos_f16": None,
+                        "key_cache": None,
+                        "value_cache": None,
+                    },
+                ).run_decompositions(decomp_table)
+                remove_functionalization(prefill_prog)
+            converter.add_exported_program(
+                prefill_prog,
+                input_names=[
+                    TRANSFORMER_INPUT_NAME,
+                    POSITION_IDS_INPUT_NAME,
+                    IN_STEP_INPUT_NAME,
+                    "target_pos_f16",
+                ],
+                state_names=[KEY_CACHE_INPUT_NAME, VALUE_CACHE_INPUT_NAME],
+                output_names=["prefill_anchor"],
+                entrypoint_name="prefill",
+            )
     else:
         with torch.no_grad():
             ext_prog = torch.export.export(
@@ -737,8 +882,9 @@ def export_decoder_and_embeddings(
             VALUE_CACHE_OUTPUT_NAME: cache_constraint,
         },
     )
+    extend_q_lens = (8,) if use_split_prefill else (8, 16, 64)
     static_shapes = {}
-    for q_len in (8, 16, 64):
+    for q_len in extend_q_lens:
         entry_shapes = {
             TRANSFORMER_INPUT_NAME: (1, q_len, 1, hidden),
             POSITION_IDS_INPUT_NAME: (1, q_len),
@@ -750,11 +896,35 @@ def export_decoder_and_embeddings(
         static_shapes[f'"{max_ctx}_{q_len}"'] = entry_shapes
     coreai_program.set_static_shape_config("extend", static_shapes)
 
+    if use_split_prefill:
+        coreai_program.set_hardware_constraints(
+            "prefill",
+            {
+                KEY_CACHE_INPUT_NAME: cache_constraint,
+                VALUE_CACHE_INPUT_NAME: cache_constraint,
+                KEY_CACHE_OUTPUT_NAME: cache_constraint,
+                VALUE_CACHE_OUTPUT_NAME: cache_constraint,
+            },
+        )
+        prefill_shapes = {}
+        for q_len in (8, 16, 64, 128):
+            prefill_shapes[f'"{max_ctx}_{q_len}"'] = {
+                TRANSFORMER_INPUT_NAME: (1, q_len, 1, hidden),
+                POSITION_IDS_INPUT_NAME: (1, q_len),
+                KEY_CACHE_INPUT_NAME: (cfg.num_hidden_layers, 1, kv_dim, 1, max_ctx),
+                VALUE_CACHE_INPUT_NAME: (cfg.num_hidden_layers, 1, kv_dim, 1, max_ctx),
+            }
+        coreai_program.set_static_shape_config("prefill", prefill_shapes)
+
     dest = out_dir / "decoder.aimodel"
     if dest.exists():
         shutil.rmtree(dest)
     coreai_program.save_asset(dest)
-    mode_tag = "fused ANE decode (causal_mask + lm_head + argmax)" if use_fused_decode else "decoupled extend + lm_head"
+    mode_tag = (
+        f"split-prefill(8,16,64,128) + fused decode(8, topk={export_topk})"
+        if use_split_prefill
+        else ("fused ANE decode (causal_mask + lm_head + argmax)" if use_fused_decode else "decoupled extend + lm_head")
+    )
     print(f"Saved decoder.aimodel [{mode_tag}] ({dir_size_mb(dest):.1f} MiB) in {time.perf_counter() - t0:.1f}s", flush=True)
     return raw_cfg
 
@@ -783,10 +953,16 @@ def main() -> None:
     parser.add_argument("--coreai-models-dir", type=Path, required=True, help="Pinned apple/coreai-models checkout")
     parser.add_argument("--output-dir", type=Path, required=True, help="Target bundle folder to populate")
     parser.add_argument("--context", type=int, default=2048, choices=[1024, 2048, 4096])
-    parser.add_argument("--encoder-bits", type=int, default=8, choices=[6, 8, 16])
+    parser.add_argument("--encoder-bits", type=int, default=6, choices=[6, 8, 16])
     parser.add_argument("--encoder-query-chunk", type=int, default=250)
     parser.add_argument("--backbone-bits", type=int, default=6, choices=[4, 6, 8])
+    parser.add_argument("--ffn-bits", type=int, default=4, choices=[0, 4, 6, 8],
+                        help="Optional lower bit-width for middle-layer FFNs (layers 2..N-3); 0 matches --backbone-bits")
     parser.add_argument("--lm-head-bits", type=int, default=6, choices=[6, 8])
+    parser.add_argument("--export-topk", type=int, default=3, choices=[0, 3, 5],
+                        help="ANE-native FP16-safe Top-K token+probability output (next_token_topk) for downstream rescue")
+    parser.add_argument("--no-split-prefill", action="store_true",
+                        help="Disable split backbone-only prefill entrypoints and fall back to legacy extend_{ctx}_{8,16,64}")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--encoder-only", action="store_true", help="Only re-export audio_encoder.aimodel in place")
     parser.add_argument("--decoder-only", action="store_true", help="Only re-export decoder.aimodel and embed_tokens.safetensors in place")
@@ -816,6 +992,9 @@ def main() -> None:
         args.backbone_bits,
         args.lm_head_bits,
         args.workers,
+        export_topk=args.export_topk,
+        ffn_bits=args.ffn_bits,
+        split_prefill=not args.no_split_prefill,
     )
     if args.decoder_only:
         return
@@ -831,10 +1010,15 @@ def main() -> None:
 
     merge_size = int(raw_cfg.get("audio_merge_size", 4))
     max_source_pos = int(audio_cfg.get("max_source_positions", 1500))
+    fused_decode = bool(args.context <= 2048 and int(text_cfg["vocab_size"]) % 128 == 0)
+    use_split = bool(fused_decode and not args.no_split_prefill)
+    ffn_tag = f"-ffn{args.ffn_bits}b" if (args.ffn_bits in (4, 6, 8) and args.ffn_bits != args.backbone_bits) else ""
+    topk_tag = f"-topk{args.export_topk}" if args.export_topk > 0 else ""
+    split_tag = "-splitprefill" if use_split else ""
     meta = {
         "kind": "asr",
         "asr_family": "moss_transcribe_diarize",
-        "compression": f"enc-{args.encoder_bits}bit-dec-{args.backbone_bits}bit-lm{args.lm_head_bits}-emb-int8",
+        "compression": f"enc-{args.encoder_bits}bit-dec-{args.backbone_bits}bit{ffn_tag}-lm{args.lm_head_bits}{split_tag}{topk_tag}-emb-int8",
         "source": {
             "hf_model_id": hf_model_id,
             "revision": revision,
@@ -852,7 +1036,9 @@ def main() -> None:
             "vocab_size": int(text_cfg["vocab_size"]),
             "hidden_size": int(text_cfg["hidden_size"]),
             "eos_token_ids": [151643, 151645],
-            "fused_decode": bool(args.context <= 2048 and int(text_cfg["vocab_size"]) % 128 == 0),
+            "fused_decode": fused_decode,
+            "split_prefill": use_split,
+            "export_topk": int(args.export_topk),
             "argmax_block_size": 128,
         },
         "asr": {

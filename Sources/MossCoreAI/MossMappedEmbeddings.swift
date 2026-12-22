@@ -60,8 +60,28 @@ public final class MossMappedEmbeddings: Sendable {
             let sPtr = base.advanced(by: scaleOffset + tid * 2).assumingMemoryBound(to: Float16.self)
             let scale = Float(sPtr.pointee)
             let wPtr = base.advanced(by: weightOffset + tid * h).assumingMemoryBound(to: Int8.self)
-            for i in 0..<h {
+            let vecCount = h & ~7
+            let scaleVec = SIMD8<Float>(repeating: scale)
+            var i = 0
+            while i < vecCount {
+                let raw8 = SIMD8<Int8>(
+                    wPtr[i], wPtr[i &+ 1], wPtr[i &+ 2], wPtr[i &+ 3],
+                    wPtr[i &+ 4], wPtr[i &+ 5], wPtr[i &+ 6], wPtr[i &+ 7]
+                )
+                let scaled = SIMD8<Float>(raw8) * scaleVec
+                dst[i] = Float16(scaled[0])
+                dst[i &+ 1] = Float16(scaled[1])
+                dst[i &+ 2] = Float16(scaled[2])
+                dst[i &+ 3] = Float16(scaled[3])
+                dst[i &+ 4] = Float16(scaled[4])
+                dst[i &+ 5] = Float16(scaled[5])
+                dst[i &+ 6] = Float16(scaled[6])
+                dst[i &+ 7] = Float16(scaled[7])
+                i &+= 8
+            }
+            while i < h {
                 dst[i] = Float16(Float(wPtr[i]) * scale)
+                i &+= 1
             }
         }
     }
