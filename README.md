@@ -291,9 +291,9 @@ This keeps `1/m` ≥ 4× above FP16 min-normal across the full FP16 dynamic rang
 </details>
 
 <details>
-<summary><strong>2. 100%-ANE Fused Decode, Staggered Loading &amp; Why 6-bit Beats 4-bit</strong></summary>
+<summary><strong>2. 100%-ANE Split-Prefill, Fused Top-K Decode &amp; Selective 6/4-bit Compression</strong></summary>
 
-- **Why 100%-ANE Fused Decode Matters on iOS**: Decoupled Core AI LLM exports run `extend` on ANE, copy hidden states back, run a separate `lm_head` call, read back `304 KB` of FP16 logits (`151,936` vocab), and scan argmax on CPU. Under iOS background wakes or thermal throttling, CPU-side argmax and mask fills bottleneck decode. Fusing in-graph pure-FP16 `causal_mask`, active-slot selection, 6-bit single-row `lm_head`, and two-stage pure-FP16 `amax + where + amin` argmax (`1187 × 128`) into each `extend_2048_{8,16,64}` entrypoint keeps 100% of every decode step inside one ANE region (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`) returning just 4 bytes (`[best_block, best_inner]`) with bit-exact 28-layer parity.
+- **Why 100%-ANE Split-Prefill + Fused Top-K Decode Matters on iOS**: Decoupled Core AI LLM exports run `extend` on ANE, copy hidden states back, run a separate `lm_head` call, read back `304 KB` of FP16 logits (`151,936` vocab), and scan argmax on CPU. Under iOS background wakes or thermal throttling, CPU-side argmax and mask fills bottleneck decode. v2 goes further than v1 fused decode by splitting non-final prompt chunks into backbone-only `prefill_2048_{8,16,64,128}` entrypoints (skipping redundant 151k-vocab `lm_head` sweeps) while keeping the final chunk and decode loop inside a single `extend_2048_8` ANE region (`mps.fullyPlacedOnANE` + `mps.noGPUActivity`) returning a 4-byte `[best_block, best_inner]` argmax pair plus an 18-byte `next_token_topk` FP16 Top-3 candidate tensor with bit-exact 28-layer parity.
 - **Why Selective Mixed Precision (6-bit attn/edge + 4-bit middle FFN) + Staggered Loading (`--staggered`) Beats Uniform 4-bit**:
   - In controlled Mac A/B tests, uniform 4-bit KMeans palettization shrank `decoder.aimodel` to `326.5 MiB` (`100%-ANE PASS`), but **dropped speaker switch `[S02]`** on English multi-speaker dialogue and misheard proper nouns (`Emil` → `Amiel`).
   - v2 instead keeps all attention projections, edge layers `0..3` & `24..27`, and `lm_head` at **6-bit** while compressing only middle-layer FFNs (`4..23`) to **4-bit `g = 16`** (`380.7 MiB`) and the Whisper encoder to **6-bit `g = 16`** (`228.9 MiB`), cutting `134 MiB` total with **100% character-identical transcripts and speaker switches**. Combined with `MossLoadOptions(staggeredComponents: true)` (`--staggered`), peak RAM drops by another **`~350–450 MiB`**.
@@ -371,20 +371,20 @@ Set `MOSS_HF_DIR` and `COREAI_MODELS_DIR` to reuse an existing snapshot and Appl
 ├── Package.swift
 ├── Sources/
 │   ├── MossCoreAI/
-│   │   ├── MossCoreAIEngine.swift           # Native Apple Core AI ANE actor (fused + staggered + anchor bridge)
-│   │   ├── MossWhisperMel.swift             # Accelerate 80-mel frontend + 30s chunk packer + quiet splitter
-│   │   ├── MossTokenizer.swift              # Offline Byte-Level BPE tokenizer + 5s time-anchor prompts
-│   │   ├── MossMappedEmbeddings.swift       # Zero-copy mmap symmetric int8 + FP16 embedding reader
+│   │   ├── MossCoreAIEngine.swift           # Native Apple Core AI ANE actor (split-prefill + fused Top-K + staggered + anchor bridge)
+│   │   ├── MossWhisperMel.swift             # AMX cblas_sgemm + vImage FP16 80-mel frontend + 30s packer + quiet splitter
+│   │   ├── MossTokenizer.swift              # Process-cached offline BPE tokenizer + O(1) incremental UTF-8 decode + 5s anchors
+│   │   ├── MossMappedEmbeddings.swift       # SIMD8 vectorized zero-copy mmap symmetric int8 + FP16 embedding reader
 │   │   ├── MossTranscriptStreamParser.swift # Zero-regex streaming parser, adapter, loop guard & MossSuffixAnchorBridge
 │   │   ├── MossTextSanitizer.swift          # Acoustic tag, cycle, numeric anchor & refusal hygiene
 │   │   └── MossError.swift
 │   └── moss-cli/
-│       └── main.swift                       # macOS 27+ command-line transcription & diarization tool
+│       └── main.swift                       # macOS 27+ command-line transcription, diarization & --topk inspection tool
 ├── Tests/MossCoreAITests/
-│   └── MossCoreAITests.swift                # Unit tests for mel, tokenizer, parser, mmap & suffix anchor bridge
+│   └── MossCoreAITests.swift                # 15 unit tests (mel, cached/incremental tokenizer, parser, SIMD8 mmap, anchor bridge)
 ├── docs/assets/                             # Reference integration screenshots (synthetic demo data)
 ├── scripts/
-│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI exporter (SafeFTZMaxAbsRMSNorm + fused ANE decode)
+│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI v2 exporter (SafeFTZ + mixed 6/4-bit + split-prefill + Top-K 3)
 │   ├── export_coreai_moss_asr.sh            # End-to-end export wrapper
 │   └── download_model.sh                    # SHA-256 verified Hugging Face bundle downloader & in-place upgrader
 ├── LICENSE                                  # Apache-2.0

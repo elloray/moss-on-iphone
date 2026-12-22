@@ -289,9 +289,9 @@ x_scaled = x / m                                     # 1/m >= 2.44e-4（高于 F
 </details>
 
 <details>
-<summary><strong>2. 100%-ANE 融合解码、错峰加载与为何坚持 6-bit 而非 4-bit</strong></summary>
+<summary><strong>2. 100%-ANE 拆分预填充、融合 Top-K 解码与选择性 6/4-bit 混合压缩</strong></summary>
 
-- **为什么 100%-ANE 融合解码对 iOS 至关重要**：解耦版 Core AI LLM 导出每解码 1 个 token 需先在 ANE 跑完 `extend`，再额外提交一次 `lm_head`、将 `304 KB` 的 151,936 维 FP16 logits 拷贝回 CPU 做 argmax，并每步从 CPU 回写 `causal_mask`。在 iOS 后台唤醒或温控限频时，CPU/GPU 侧开销会显著拖慢解码。本项目将图内纯 FP16 `causal_mask`、活跃槽位切片、6-bit 单行 `lm_head` 与纯 FP16 两级 `amax + where + amin` argmax（`1187 × 128`）全部融进 `extend_2048_{8,16,64}` 单一 ANE 区域（`mps.fullyPlacedOnANE` + `mps.noGPUActivity`），每步仅回传 4 字节 `[best_block, best_inner]`，28 层实权数值逐 token 一致。
+- **为什么 100%-ANE 拆分预填充 + 融合 Top-K 解码对 iOS 至关重要**：解耦版 Core AI LLM 导出每解码 1 个 token 需先在 ANE 跑完 `extend`，再额外提交一次 `lm_head`、将 `304 KB` 的 151,936 维 FP16 logits 拷贝回 CPU 做 argmax，并每步从 CPU 回写 `causal_mask`。在 iOS 后台唤醒或温控限频时，CPU/GPU 侧开销会显著拖慢解码。v2 在 v1 融合解码基础上进一步将非末块 Prompt 拆到纯主干 `prefill_2048_{8,16,64,128}`（彻底省去冗余 151k 词表 `lm_head` 扫描），末块与自回归解码则保持在单一 `extend_2048_8` ANE 区域（`mps.fullyPlacedOnANE` + `mps.noGPUActivity`），仅回传 4 字节 `[best_block, best_inner]` 与 18 字节 `next_token_topk` FP16 Top-3 候选张量，28 层实权数值逐 token 一致。
 - **为什么用「选择性混合精度（6-bit 注意力/首尾层 + 4-bit 中间 FFN）+ 错峰加载」替代全 4-bit 量化**：
   - 在 Mac A/B 实测中，全 4-bit KMeans 调色板量化虽能把 `decoder.aimodel` 压到 `326.5 MiB`（同样 100%-ANE PASS），但在英文多人对话上**丢失了 `[S02]` 说话人切换**，且专有名词识别退化（如 `Emil` → `Amiel`）。
   - v2 改为保持全部注意力投影、首尾 `0..3` / `24..27` 层及 `lm_head` 为 **6-bit**，仅把中间层 FFN（`4..23`）压到 **4-bit `g = 16`**（`380.7 MiB`），同时把 Whisper 编码器压到 **6-bit `g = 16`**（`228.9 MiB`），整包立减 `134 MiB` 且**中英文转写与说话人切换 100% 逐字一致**；再叠加 `MossLoadOptions(staggeredComponents: true)`（CLI `--staggered`），峰值内存进一步直降 **`~350–450 MiB`**。
@@ -369,20 +369,20 @@ swift test
 ├── Package.swift
 ├── Sources/
 │   ├── MossCoreAI/
-│   │   ├── MossCoreAIEngine.swift           # Core AI ANE 原生推理 Actor（融合解码 + 错峰加载 + 锚点桥接）
-│   │   ├── MossWhisperMel.swift             # Accelerate 80-mel 前端 + 30s 打包器 + 静默切窗
-│   │   ├── MossTokenizer.swift              # 离线 Byte-Level BPE 分词器 + 5s 时间锚点 Prompt
-│   │   ├── MossMappedEmbeddings.swift       # 零拷贝 mmap 对称 int8 + FP16 词嵌入读取器
+│   │   ├── MossCoreAIEngine.swift           # Core AI ANE 原生推理 Actor（拆分预填充 + 融合 Top-K + 错峰加载 + 锚点桥接）
+│   │   ├── MossWhisperMel.swift             # AMX cblas_sgemm + vImage FP16 80-mel 前端 + 30s 打包器 + 静默切窗
+│   │   ├── MossTokenizer.swift              # 进程级缓存离线 BPE 分词器 + O(1) 增量 UTF-8 解码 + 5s 时间锚点
+│   │   ├── MossMappedEmbeddings.swift       # SIMD8 向量化零拷贝 mmap 对称 int8 + FP16 词嵌入读取器
 │   │   ├── MossTranscriptStreamParser.swift # 零正则流式解析器、适配器、循环守卫与 MossSuffixAnchorBridge
 │   │   ├── MossTextSanitizer.swift          # 拟声词、周期循环、数字回声与拒答净化
 │   │   └── MossError.swift
 │   └── moss-cli/
-│       └── main.swift                       # macOS 27+ 命令行转写与多说话人分离工具
+│       └── main.swift                       # macOS 27+ 命令行转写、说话人分离与 --topk 候选查看工具
 ├── Tests/MossCoreAITests/
-│   └── MossCoreAITests.swift                # Mel、分词、流式解析、mmap 与尾置锚点单元测试
+│   └── MossCoreAITests.swift                # 15 项单元测试（Mel、缓存/增量分词、解析器、SIMD8 mmap、尾置锚点）
 ├── docs/assets/                             # 生产集成示例截图（虚构演示数据）
 ├── scripts/
-│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI 导出器（SafeFTZMaxAbsRMSNorm + 融合解码）
+│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI v2 导出器（SafeFTZ + 混合 6/4-bit + 拆分预填充 + Top-K 3）
 │   ├── export_coreai_moss_asr.sh            # 一键导出封装脚本
 │   └── download_model.sh                    # SHA-256 校验下载与原地增量升级脚本
 ├── LICENSE                                  # Apache-2.0
