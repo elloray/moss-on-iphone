@@ -12,7 +12,7 @@ Swift 包 (`MossCoreAI`) · macOS 命令行 (`moss-cli`) · 可复现 Core AI �
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb.svg" alt="License: Apache-2.0" height="20" /></a>
   <a href="Package.swift"><img src="https://img.shields.io/badge/Swift-6%20%7C%20iOS%2027%2B%20%7C%20macOS%2027%2B-ea580c.svg" alt="Swift 6 | iOS 27+ | macOS 27+" height="20" /></a>
   <a href="#模型架构与组件构成"><img src="https://img.shields.io/badge/Core%20AI-100%25%20ANE%20Fused-7c3aed.svg" alt="Core AI: 100% ANE Fused" height="20" /></a>
-  <a href="https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE"><img src="https://img.shields.io/badge/Bundle-769.2%20MiB%20(v2)-0284c7.svg" alt="Bundle: 769.2 MiB (v2)" height="20" /></a>
+  <a href="https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE"><img src="https://img.shields.io/badge/Bundle-769.3%20MiB%20(v3)-0284c7.svg" alt="Bundle: 769.3 MiB (v3)" height="20" /></a>
   <a href="#量化与真机-ane-实测验证"><img src="https://img.shields.io/badge/iPhone%2018%20Pro-8.2%C3%97%20RT%20(RTF%200.122)-16a34a.svg" alt="iPhone 18 Pro: 8.2x RT" height="20" /></a>
 </p>
 
@@ -26,21 +26,22 @@ Swift 包 (`MossCoreAI`) · macOS 命令行 (`moss-cli`) · 可复现 Core AI �
 
 在移动端落地端到端多说话人语音转写，通常面临三难选择：上传隐私录音依赖云端 API、拼装脆弱的多模型流水线（ASR + VAD + 外部声纹聚类），或使用朴素 Core AI 导出方案 —— 在 Apple ANE FP16 硬件上出现数值崩塌、在 iOS 后台 CPU/GPU 限频下卡顿，并轻易触碰后台内存红线。
 
-**MOSS on iPhone** 将 [`OpenMOSS-Team/MOSS-Transcribe-Diarize`（0.9B）](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 封装为单个 **`769.2 MiB`** 离线 Core AI v2 模型包（相比 v1 缩小 `134 MiB`，输出逐字完全一致），配套专为 Apple Neural Engine 约束打造的 Swift 推理库（`MossCoreAI`）、macOS 命令行工具（`moss-cli`）与完整可复现导出脚本。
+**MOSS on iPhone** 将 [`OpenMOSS-Team/MOSS-Transcribe-Diarize`（0.9B）](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 封装为单个 **`769.3 MiB`** 离线 Core AI v3 模型包（相比 v1 缩小 `134 MiB`，输出逐字完全一致），配套专为 Apple Neural Engine 约束打造的 Swift 推理库（`MossCoreAI`）、macOS 命令行工具（`moss-cli`）与完整可复现导出脚本。
 
+- **按头 `key` 双向注意力编码器（`v3`，零精度损失）** —— 用单次共享 K 转置的按头 `K^T Q` 双向 SDPA 替换编码器原整块注意力图（`scripts/echo_encoder_attention.py`），ANE 编码耗时立降 **`-32.6%`**（`234.6 → 158.1 ms`）、iPhone `h19p` 离线编译提速 **`-27.3%`**（`140.3 → 102.0 s`）、83 条音频端到端提速 **`-6.35%`**，且编码向量与 `v2` **`cos = 1.000000`** 字节级完全一致。
 - **100%-ANE 拆分预填充 + 融合解码 + 原生 Top-K 3** —— 将非末块主干预填充（`prefill_2048_{8,16,64,128}`，彻底跳过冗余 151k 词表 `lm_head` 计算）与单次融合解码（`extend_2048_8`）拆开，在单一 `mps.fullyPlacedOnANE` + `mps.noGPUActivity` ANE 区域内融合图内纯 FP16 `causal_mask`、28 层 `SafeFTZMaxAbsRMSNorm`、状态化 KV Cache、活跃槽位切片、6-bit 单行 `lm_head`、纯 FP16 两级 argmax（`1187 × 128`）与 FP16 安全 Top-3 声学候选（`next_token_topk`，18 字节）。
-- **选择性混合精度压缩（较 v1 缩减 `134 MiB`）** —— 采用 6-bit（`g = 16`）Whisper-medium 音频编码器（`228.9 MiB`，`-79.3 MiB`）搭配选择性混合精度解码器（`380.7 MiB`，`-54.8 MiB`：注意力投影、首尾 0–3 / 24–27 层与 `lm_head` 保持 6-bit，仅中间层 FFN 压至 4-bit），完整保留多说话人切换与逐字精度，同时降低下载体积与 ANE 访存带宽。
+- **选择性混合精度压缩（较 v1 缩减 `134 MiB`）** —— 采用 6-bit（`g = 16`）Whisper-medium 音频编码器（`229.1 MiB`，`-79.1 MiB`）搭配选择性混合精度解码器（`380.7 MiB`，`-54.8 MiB`：注意力投影、首尾边界层与 `lm_head` 保持 6-bit，仅中间层 FFN 压至 4-bit），完整保留多说话人切换与逐字精度，同时降低下载体积与 ANE 访存带宽。
 - **修复 Apple ANE FP16 FTZ 归零（`SafeFTZMaxAbsRMSNorm`）** —— 解决 MOSS `<|im_start|>` 注意力汇聚 token（`|x| = 34,479.5`）在 ANE 上触发 FP16 subnormal Flush-To-Zero 导致的输出归零与数字死循环问题。
-- **编解码错峰加载（`--staggered`）** —— 开启 `MossLoadOptions(staggeredComponents: true)` 后，先仅驻留 `228.9 MiB` 编码器完成全部分窗编码、彻底释放后再仅加载 `380.7 MiB` 解码器；峰值内存立降 **`~350–450 MiB`** 且零精度损失。
+- **编解码错峰加载（`--staggered`）** —— 开启 `MossLoadOptions(staggeredComponents: true)` 后，先仅驻留 `229.1 MiB` 编码器完成全部分窗编码、彻底释放后再仅加载 `380.7 MiB` 解码器；峰值内存立降 **`~350–450 MiB`** 且零精度损失。
 - **原生跨段说话人连贯（`MossSuffixAnchorBridge`）** —— 在 MOSS 单个 2048-token 窗口末尾拼接短锚点人声（`1.8s` 前置静音 + `≤2.5s` 纯人声片段），由模型自身完成跨段 `[S01]` / `[S02]` 身份对齐；时间轴零偏移、无锚点文字泄漏、无需外部声纹模型。
-- **生产级 Swift 运行时与独立前端** —— AMX `cblas_sgemm` + `vImage` FP16 80-mel 前端、`SIMD8` 向量化零拷贝 `mmap` int8 词嵌入（常驻 `< 3 MiB`）、进程级缓存 `MossTokenizer` 与 O(1) 增量 UTF-8 流式解码、零正则流式状态机解析器、Token 周期与增量循环守卫、静默边界切窗及插话重叠时间戳保留。除 `MossCoreAIEngine` 外全部模块均无 `CoreAI` 依赖，可独立运行于 **iOS 17+ / macOS 14+**。
+- **生产级 Swift 运行时与独立前端** —— AMX `cblas_sgemm` + `vImage` FP16 80-mel 前端、有界内存 POSIX `pread` + `SIMD8` int8 词嵌入（常驻 scale 仅 `~304 KiB`、零逐 token 堆分配）、进程级缓存强类型 `Decodable` `MossTokenizer`（冷解析提速约 2×）与 O(1) 增量 UTF-8 流式解码、零正则流式状态机解析器、Token 周期与增量循环守卫、静默边界切窗及插话重叠时间戳保留。除 `MossCoreAIEngine` 外全部模块均无 `CoreAI` 依赖，可独立运行于 **iOS 17+ / macOS 14+**。
 
-| | 云端多说话人 ASR | 朴素 Core AI 导出 | **MOSS on iPhone (v2)** |
+| | 云端多说话人 ASR | 朴素 Core AI 导出 | **MOSS on iPhone (v3)** |
 | :--- | :--- | :--- | :--- |
-| **隐私与离线能力** | 需上传音频、依赖网络 | 离线 | **100% 离线**，单包 `769.2 MiB` |
-| **ANE 执行与后台速度** | 远端算力 | 解耦 `extend` + `lm_head` + 304 KB logits 回传 + CPU argmax（后台易受限频） | **Split-Prefill + 100%-ANE 融合解码** + 18 字节 Top-K 3（iPhone 18 Pro **8.2×+ 实时**） |
+| **隐私与离线能力** | 需上传音频、依赖网络 | 离线 | **100% 离线**，单包 `769.3 MiB` |
+| **ANE 执行与后台速度** | 远端算力 | 解耦 `extend` + `lm_head` + 304 KB logits 回传 + CPU argmax（后台易受限频） | **按头 `key` 编码器 + Split-Prefill + 100%-ANE 融合解码** + 18 字节 Top-K 3（iPhone 18 Pro **8.2×+ 实时**） |
 | **FP16 硬件数值稳定性** | 不适用 | `<\|im_start\|>` 处下溢归零（`1/34480 < 2⁻¹⁴` FTZ） | **`SafeFTZMaxAbsRMSNorm`**，覆盖 FP16 全动态范围（`\|x\| ≤ 65,504`） |
-| **内存占用（`2048` 窗）** | 远端 | 编码器与解码器始终同时常驻 | **混合 6/4-bit + 错峰模式（`--staggered`）**峰值内存再降 `~350–450 MiB`，零精度回退 |
+| **内存占用（`2048` 窗）** | 远端 | 编码器与解码器始终同时常驻 | **混合 6/4-bit + 错峰（`--staggered`）+ `pread` 词嵌入**（常驻 scale 仅 `~304 KiB`） |
 | **跨段说话人一致性** | 需整场合并上传 | 单窗匿名编号跨段互换 | **内置 `MossSuffixAnchorBridge`** 原生跨段对齐，时间轴 0 偏移 |
 
 ---
@@ -56,9 +57,9 @@ Swift 包 (`MossCoreAI`) · macOS 命令行 (`moss-cli`) · 可复现 Core AI �
 | **缓存热加载（`AIModelCache.default`）** | **`261–358 ms`** |
 | **内存占用（标准 / 错峰模式）** | 标准：常驻 `~1.16 GiB` · 活跃中位 `1,881 MiB` · 峰值 `2,333 MiB`（`mmap` 词嵌入 `< 3 MiB`）· 错峰（`--staggered`）：**峰值内存降 `~350–450 MiB`** |
 | **`audio_encoder.aimodel` ANE vs CPU 对齐** | `212–324 ms` / 30s 块 · **余弦相似度 `0.9988`** |
-| **`audio_encoder.h19p.aimodelc`（v2，`coreai-build`）** | **PASS** — `228.9 MiB`（`UInt6` `g = 16` KMeans LUT `conv2d`，100% ANE `mps.fullyPlacedOnANE` + `mps.noGPUActivity`） |
-| **`decoder.h19p.aimodelc`（v2，`coreai-build`）** | **PASS** — `380.7 MiB`（混合 `UInt6` 注意力/首尾层 + `UInt4` 中间 FFN），**5/5 入口 100% ANE**（`prefill_2048_{8,16,64,128}` + 含 Top-K 3 的融合 `extend_2048_8`），含 `SafeFTZMaxAbsRMSNorm` |
-| **v2 vs v1 端到端一致性（macOS ANE）** | 中英文多说话人转写 **100% 逐字一致** · 英文耗时降 `7.4%`（`1141 ms` vs `1232 ms`）、总包缩小 `134 MiB` |
+| **`audio_encoder.h19p.aimodelc`（v3，`coreai-build`）** | **PASS** — `229.1 MiB`（`UInt6` `g = 16` + 按头 `key` SDPA；编译后 `256.3 MiB`，编译 **`102.0 s`，较 v2 快 `-27.3%`**；100% ANE `mps.fullyPlacedOnANE` + `mps.noGPUActivity`，`0 metallib`） |
+| **`decoder.h19p.aimodelc`（v3，`coreai-build`）** | **PASS** — `380.7 MiB`（混合 `UInt6` 注意力/边界层 + `UInt4` 中间 FFN；编译后 `442.1 MiB`，`104.8 s`），**5/5 入口 100% ANE**（`prefill_2048_{8,16,64,128}` + 含 Top-K 3 的融合 `extend_2048_8`），含 `SafeFTZMaxAbsRMSNorm` |
+| **v3 vs v2 受控 ANE A/B（83 条 + 50s 多人长对话）** | 编码器 **`158.1 ms` vs `234.6 ms`（`-32.6%`）** · 83 条端到端 **`-6.35%`**（`RTF 0.1216 → 0.1138`）· 编码向量 **`cos = 1.000000`** 字节级一致 · **83/83 文本 / 说话人 / 时间戳 100% 零差异**（`EN WER 2.59%`，偏移 `0.000 s`） |
 | **Swift 80-mel 前端与分词器对齐** | `maxAbsErr = 0.000381`（Float16 ULP 以内）· Prompt 逐 token 与 HF `MossTranscribeDiarizeProcessor` **`482/482`** 完全一致 |
 
 ---
@@ -80,19 +81,19 @@ Swift 包 (`MossCoreAI`) · macOS 命令行 (`moss-cli`) · 可复现 Core AI �
 
 ## 模型架构与组件构成
 
-基于 [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)（`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`，Apache-2.0）、锁定版本的 [`apple/coreai-models`](https://github.com/apple/coreai-models)（`f6657f71417cf52ed68e940e4a237beb56c20f09`）与 `coreai-torch 0.4.3` 导出。全部 10 个 v2 文件合计 **`769.2 MiB`**（`806,526,427` 字节；Hugging Face 上的 `v1/` 目录继续完整保留以兼容旧版客户端），默认 **`2048` token 上下文**（每窗约 55–60 秒，导出脚本另支持 `1024` / `4096`）：
+基于 [`OpenMOSS-Team/MOSS-Transcribe-Diarize`](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)（`e6d68cdfcddbdad1a7e8454f0cb859cad76e2502`，Apache-2.0）、锁定版本的 [`apple/coreai-models`](https://github.com/apple/coreai-models)（`f6657f71417cf52ed68e940e4a237beb56c20f09`）与 `coreai-torch 0.4.3` 导出。全部 10 个 v3 文件合计 **`769.3 MiB`**（`806,667,177` 字节；Hugging Face 上的 `v1/`、`v2/` 目录继续完整保留以兼容旧版客户端），默认 **`2048` token 上下文**（每窗约 55–60 秒，导出脚本另支持 `1024` / `4096`）：
 
-1. **`audio_encoder.aimodel`（`228.9 MiB`，6-bit `g = 16` 分组 KMeans 调色板量化）**
-   - 24 层 Whisper-medium 音频编码器（`d_model = 1024`，16 头）+ 2 层步长 2 卷积前端 + 4× 时序合并 MLP 适配器（`4096 → 2048 → 1024`），重写为 ANE 原生 `BC1S` 布局（`Conv2d` + `SafeMaxAbsLayerNorm` + `BidirectionalSDPA`）。
+1. **`audio_encoder.aimodel`（`229.1 MiB`，6-bit `g = 16` 分组 KMeans + 按头 `key` 双向 SDPA）**
+   - 24 层 Whisper-medium 音频编码器（`d_model = 1024`，16 头）+ 2 层步长 2 卷积前端 + 4× 时序合并 MLP 适配器（`4096 → 2048 → 1024`），重写为 ANE 原生 `BC1S` 布局（`Conv2d` + `SafeMaxAbsLayerNorm` + 单次共享 K 转置的按头 `key` `BidirectionalSDPA`）。ANE 编码提速 **-32.6%**、`h19p` 编译提速 **-27.3%**，输出与 `v2` `cos = 1.000000` 字节级零损。
    - 固定 30 秒分块输入（`mel_features: [1, 80, 1, 3000]` FP16 → `audio_embeds: [1, 375, 1, 1024]` FP16）。
    - 标准 **80-bin Whisper log-mel 前端**，经 AMX `cblas_sgemm` 与 `vImageConvert_PlanarFtoPlanar16F` 硬件加速（`16 kHz`、`n_fft = 400`、`hop_length = 160`、Slaney mel、周期 Hann 窗、镜像填充；需**先**把原始 PCM 右补零到 `480,000` 采样再算 STFT 与 log10 归一化）。每块有效 token 数为 `((num_samples - 1) // 1280) + 1`。
-2. **`decoder.aimodel`（`380.7 MiB`，选择性混合 6-bit 注意力/首尾层 + 4-bit 中间 FFN）**
-   - 28 层 `Qwen3-0.6B` Transformer 主干（`hidden = 1024`，GQA 16Q / 8KV，`ctx = 2048`），内置 `SafeFTZMaxAbsRMSNorm`；注意力投影、首尾 0..3 / 24..27 层与 `lm_head` 保持 6-bit，仅中间层 FFN（`4..23`）使用 4-bit `g = 16` 调色板量化。
-   - **拆分预填充 + 融合 100%-ANE 入口（`prefill_2048_{8,16,64,128}` + `extend_2048_8`）**：非末块 Prompt 走纯主干 `prefill`（彻底跳过 151,936 词表 `lm_head` 扫描），末块与自回归解码走融合 `extend_2048_8`，在同一 ANE 区域内完成纯 FP16 `causal_mask`、状态化 `interleave=8` KV Cache、活跃槽位切片、6-bit 单行 `lm_head`、纯 FP16 两级 `amax + where + amin` 精确 argmax（`1187 × 128`）以及 FP16 安全 Top-3 声学候选输出（`next_token_topk`，18 字节）。Swift 运行时自动探测 v2 特性并 100% 向下兼容 v1 `extend_2048_{8,16,64}` 及早期解耦模型包。
+2. **`decoder.aimodel`（`380.7 MiB`，选择性混合 6-bit 注意力/边界层 + 4-bit 中间 FFN）**
+   - 28 层 `Qwen3-0.6B` Transformer 主干（`hidden = 1024`，GQA 16Q / 8KV，`ctx = 2048`），内置 `SafeFTZMaxAbsRMSNorm`；注意力投影、边界层 `0, 1, 26, 27` 与 `lm_head` 保持 6-bit，仅中间层 FFN（`2..25`）使用 4-bit `g = 8` 调色板量化。
+   - **拆分预填充 + 融合 100%-ANE 入口（`prefill_2048_{8,16,64,128}` + `extend_2048_8`）**：非末块 Prompt 走纯主干 `prefill`（彻底跳过 151,936 词表 `lm_head` 扫描），末块与自回归解码走融合 `extend_2048_8`，在同一 ANE 区域内完成纯 FP16 `causal_mask`、状态化 `interleave=8` KV Cache、活跃槽位切片、6-bit 单行 `lm_head`、纯 FP16 两级 `amax + where + amin` 精确 argmax（`1187 × 128`）以及 FP16 安全 Top-3 声学候选输出（`next_token_topk`，18 字节）。Swift 运行时自动探测 v2/v3 特性并 100% 向下兼容 v1 `extend_2048_{8,16,64}` 及早期解耦模型包。
 3. **`embed_tokens.safetensors`（`148.7 MiB`，按行对称 int8 + FP16 scale）**
-   - CPU 侧零拷贝 `mmap` 按需查表（常驻内存 `< 3 MiB`）。
+   - CPU 侧有界内存 POSIX `pread` + `SIMD8` 按需查表（常驻 scale 仅 `~304 KiB`，零逐 token 堆分配）。
 4. **`tokenizer/`（`10.9 MiB`）**
-   - 内嵌 Hugging Face `tokenizer.json` + `tokenizer_config.json`，离线 Byte-Level BPE 分词（`<|audio_start|> = 151669`、`<|audio_end|> = 151670`、`<|audio_pad|> = 151671`）。
+   - 内嵌 Hugging Face `tokenizer.json` + `tokenizer_config.json`，强类型 `Decodable` 快速离线 Byte-Level BPE 分词（`<|audio_start|> = 151669`、`<|audio_end|> = 151670`、`<|audio_pad|> = 151671`）。
 
 ---
 
@@ -141,7 +142,7 @@ cd moss-on-iphone
 ./scripts/download_model.sh
 ```
 
-脚本从 [Hugging Face 固定修订](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/0f48f2e3206803bba8b43e1807e92e72e9ad2f75/v2/moss-transcribe-diarize-0.9b)拉取 v2 拆分预填充 + Top-K 模型包（`769.2 MiB`），并对清单与全部文件执行 SHA-256 校验（国内网络可加前缀 `HF_ENDPOINT=https://hf-mirror.com`；`v1/` 目录保持不动以兼容旧版客户端）。原地升级旧版模型包时，先更新 `MossCoreAI`，再执行 `./scripts/download_model.sh /已有模型目录`，脚本会自动复用未变更的 `embed_tokens.safetensors` 与 `tokenizer/`、仅增量拉取差异文件。
+脚本从 [Hugging Face 固定修订（`v3`）](https://huggingface.co/Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE/tree/107bdb2845d7c63a6210ad5f0f3601d7a57a0a3c/v3/moss-transcribe-diarize-0.9b)拉取 v3 按头 `key` 编码器 + 拆分预填充 + Top-K 模型包（`769.3 MiB`），并对清单与全部文件执行 SHA-256 校验（国内网络可加前缀 `HF_ENDPOINT=https://hf-mirror.com`；`v1/` 与 `v2/` 目录保持不动以兼容旧版客户端）。原地升级旧版模型包时，先更新 `MossCoreAI`，再执行 `./scripts/download_model.sh /已有模型目录`，脚本会自动复用未变更文件（从 `v2 → v3` 仅增量拉取 `audio_encoder.aimodel`）。
 
 ### 2. 使用 macOS 命令行（`moss-cli`）
 
@@ -289,12 +290,13 @@ x_scaled = x / m                                     # 1/m >= 2.44e-4（高于 F
 </details>
 
 <details>
-<summary><strong>2. 100%-ANE 拆分预填充、融合 Top-K 解码与选择性 6/4-bit 混合压缩</strong></summary>
+<summary><strong>2. 100%-ANE 按头编码器注意力、拆分预填充、融合 Top-K 解码与选择性 6/4-bit 混合压缩</strong></summary>
 
-- **为什么 100%-ANE 拆分预填充 + 融合 Top-K 解码对 iOS 至关重要**：解耦版 Core AI LLM 导出每解码 1 个 token 需先在 ANE 跑完 `extend`，再额外提交一次 `lm_head`、将 `304 KB` 的 151,936 维 FP16 logits 拷贝回 CPU 做 argmax，并每步从 CPU 回写 `causal_mask`。在 iOS 后台唤醒或温控限频时，CPU/GPU 侧开销会显著拖慢解码。v2 在 v1 融合解码基础上进一步将非末块 Prompt 拆到纯主干 `prefill_2048_{8,16,64,128}`（彻底省去冗余 151k 词表 `lm_head` 扫描），末块与自回归解码则保持在单一 `extend_2048_8` ANE 区域（`mps.fullyPlacedOnANE` + `mps.noGPUActivity`），仅回传 4 字节 `[best_block, best_inner]` 与 18 字节 `next_token_topk` FP16 Top-3 候选张量，28 层实权数值逐 token 一致。
-- **为什么用「选择性混合精度（6-bit 注意力/首尾层 + 4-bit 中间 FFN）+ 错峰加载」替代全 4-bit 量化**：
-  - 在 Mac A/B 实测中，全 4-bit KMeans 调色板量化虽能把 `decoder.aimodel` 压到 `326.5 MiB`（同样 100%-ANE PASS），但在英文多人对话上**丢失了 `[S02]` 说话人切换**，且专有名词识别退化（如 `Emil` → `Amiel`）。
-  - v2 改为保持全部注意力投影、首尾 `0..3` / `24..27` 层及 `lm_head` 为 **6-bit**，仅把中间层 FFN（`4..23`）压到 **4-bit `g = 16`**（`380.7 MiB`），同时把 Whisper 编码器压到 **6-bit `g = 16`**（`228.9 MiB`），整包立减 `134 MiB` 且**中英文转写与说话人切换 100% 逐字一致**；再叠加 `MossLoadOptions(staggeredComponents: true)`（CLI `--staggered`），峰值内存进一步直降 **`~350–450 MiB`**。
+- **按头 `key` 双向注意力编码器（`v3`）**：将 16 头 Whisper 编码器注意力拆为按头 `K^T Q` 矩阵乘并复用单次 `K` 转置（`scripts/echo_encoder_attention.py`），比原整块重排 SDPA 更贴合 Apple ANE SRAM 分块 —— 实测编码耗时降 **-32.6%**（`234.6 → 158.1 ms`）、iPhone `h19p` 编译耗时降 **-27.3%**（`140.3 → 102.0 s`）、83 条音频端到端提速 **-6.35%**，且编码输出与 `v2` `cos = 1.000000` 字节级一致。
+- **为什么 100%-ANE 拆分预填充 + 融合 Top-K 解码对 iOS 至关重要**：解耦版 Core AI LLM 导出每解码 1 个 token 需先在 ANE 跑完 `extend`，再额外提交一次 `lm_head`、将 `304 KB` 的 151,936 维 FP16 logits 拷贝回 CPU 做 argmax，并每步从 CPU 回写 `causal_mask`。将非末块 Prompt 拆到纯主干 `prefill_2048_{8,16,64,128}`（彻底省去冗余 151k 词表 `lm_head` 扫描；受控测试显示 `prefill_256` 会让 50s 音频反慢 +105~133 ms 且 `h19p` 编译慢 +35.6%，故保持 `prefill_max_q = 128`），末块与自回归解码保持在单一 `extend_2048_8` ANE 区域（`mps.fullyPlacedOnANE` + `mps.noGPUActivity`），仅回传 4 字节 `[best_block, best_inner]` 与 18 字节 `next_token_topk` FP16 Top-3 候选张量，28 层实权数值逐 token 一致。
+- **为什么用「选择性混合精度（6-bit 注意力/边界层 + 4-bit 中间 FFN）+ 错峰加载」替代全 4-bit 量化**：
+  - 在 Mac A/B 实测中，全 4-bit 解码器虽能压到 `326.5 MiB`（同样 100%-ANE PASS），但在英文多人对话上**丢失了 `[S02]` 说话人切换**；编码器中间层 FFN 4-bit（`layers 2..21`，省 40 MiB）也会轻微软化音色凝聚度（1/83 单人误分 + 50s 英文切段偏碎）。
+  - 保持 Whisper 编码器为 **6-bit `g = 16`**（`229.1 MiB`）、解码器全部注意力投影 / 边界层 `0, 1, 26, 27` / `lm_head` 为 **6-bit**，仅把中间层 FFN（`2..25`）压到 **4-bit `g = 8`**（`380.7 MiB`），整包立减 `134 MiB` 且**中英文转写与说话人切换 100% 逐字一致**；再叠加 `MossLoadOptions(staggeredComponents: true)`（CLI `--staggered`），峰值内存进一步直降 **`~350–450 MiB`**。
 
 </details>
 
@@ -352,14 +354,14 @@ hf download OpenMOSS-Team/MOSS-Transcribe-Diarize \
   --revision e6d68cdfcddbdad1a7e8454f0cb859cad76e2502 \
   --local-dir ./build/deps/moss-transcribe-diarize-hf
 
-# 2. 导出 v2 6-bit 编码器 + 混合 6/4-bit SafeFTZ 拆分预填充 + Top-K 3 解码器 + int8 mmap 词嵌入 + 分词器
+# 2. 导出 v3 6-bit 按头 key 编码器 + 混合 6/4-bit SafeFTZ 拆分预填充 + Top-K 3 解码器 + int8 词嵌入 + 分词器
 ./scripts/export_coreai_moss_asr.sh ./build/models/moss-transcribe-diarize-0.9b
 
-# 3. 运行 Swift 单元测试（15 项测试，无需模型权重）
+# 3. 运行 Swift 单元测试（16 项测试，无需模型权重）
 swift test
 ```
 
-可设置 `MOSS_HF_DIR` 与 `COREAI_MODELS_DIR` 复用已有本地快照与工具链。导出脚本（`scripts/export_coreai_moss_asr.py`）支持参数：`--context 1024|2048|4096`、`--encoder-bits 6|8`、`--backbone-bits 6`、`--ffn-bits 0|4`、`--lm-head-bits 6`、`--export-topk 0|3`、`--no-split-prefill`、`--encoder-only`、`--decoder-only`。
+可设置 `MOSS_HF_DIR` 与 `COREAI_MODELS_DIR` 复用已有本地快照与工具链。导出脚本（`scripts/export_coreai_moss_asr.py`）支持参数：`--context 1024|2048|4096`、`--encoder-bits 6|8`、`--encoder-attention key|original|query`、`--encoder-head-group 1`、`--backbone-bits 6`、`--ffn-bits 0|4`、`--lm-head-bits 6`、`--export-topk 0|3`、`--prefill-max-q 128|256`、`--no-split-prefill`、`--encoder-only`、`--decoder-only`。
 
 ---
 
@@ -371,20 +373,21 @@ swift test
 │   ├── MossCoreAI/
 │   │   ├── MossCoreAIEngine.swift           # Core AI ANE 原生推理 Actor（拆分预填充 + 融合 Top-K + 错峰加载 + 锚点桥接）
 │   │   ├── MossWhisperMel.swift             # AMX cblas_sgemm + vImage FP16 80-mel 前端 + 30s 打包器 + 静默切窗
-│   │   ├── MossTokenizer.swift              # 进程级缓存离线 BPE 分词器 + O(1) 增量 UTF-8 解码 + 5s 时间锚点
-│   │   ├── MossMappedEmbeddings.swift       # SIMD8 向量化零拷贝 mmap 对称 int8 + FP16 词嵌入读取器
+│   │   ├── MossTokenizer.swift              # 进程级缓存强类型 Decodable BPE 分词器 + O(1) 增量 UTF-8 + 5s 时间锚点
+│   │   ├── MossMappedEmbeddings.swift       # 有界内存 POSIX pread + SIMD8 对称 int8 + FP16 词嵌入读取器
 │   │   ├── MossTranscriptStreamParser.swift # 零正则流式解析器、适配器、循环守卫与 MossSuffixAnchorBridge
 │   │   ├── MossTextSanitizer.swift          # 拟声词、周期循环、数字回声与拒答净化
 │   │   └── MossError.swift
 │   └── moss-cli/
 │       └── main.swift                       # macOS 27+ 命令行转写、说话人分离与 --topk 候选查看工具
 ├── Tests/MossCoreAITests/
-│   └── MossCoreAITests.swift                # 15 项单元测试（Mel、缓存/增量分词、解析器、SIMD8 mmap、尾置锚点）
+│   └── MossCoreAITests.swift                # 16 项单元测试（Mel、强类型/缓存/增量分词、解析器、pread SIMD8、尾置锚点）
 ├── docs/assets/                             # 生产集成示例截图（虚构演示数据）
 ├── scripts/
-│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI v2 导出器（SafeFTZ + 混合 6/4-bit + 拆分预填充 + Top-K 3）
+│   ├── echo_encoder_attention.py            # Whisper 编码器按头 key 双向 SDPA（ANE 编码提速 32.6%）
+│   ├── export_coreai_moss_asr.py            # PyTorch -> Core AI v3 导出器（SafeFTZ + 按头 key + 混合 6/4-bit + 拆分预填充 + Top-K 3）
 │   ├── export_coreai_moss_asr.sh            # 一键导出封装脚本
-│   └── download_model.sh                    # SHA-256 校验下载与原地增量升级脚本
+│   └── download_model.sh                    # SHA-256 校验 Hugging Face v3 下载与原地增量升级脚本
 ├── LICENSE                                  # Apache-2.0
 └── NOTICE
 ```

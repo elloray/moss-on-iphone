@@ -1,12 +1,12 @@
 #!/bin/bash
-# Fetch only missing or changed files from the pinned Core AI bundle.
+# Fetch only missing or changed files from the pinned Core AI v3 bundle.
 set -euo pipefail
 
 DEST="${1:-./models/moss-transcribe-diarize-0.9b}"
 HOST="${HF_ENDPOINT:-https://huggingface.co}"
 REPO_ID="Ray00000/MOSS-Transcribe-Diarize-0.9B-CoreAI-ANE"
-REVISION="0f48f2e3206803bba8b43e1807e92e72e9ad2f75"
-BASE="${HOST%/}/$REPO_ID/resolve/$REVISION/v2/moss-transcribe-diarize-0.9b"
+REVISION="107bdb2845d7c63a6210ad5f0f3601d7a57a0a3c"
+BASE="${HOST%/}/$REPO_ID/resolve/$REVISION/v3/moss-transcribe-diarize-0.9b"
 
 python3 - "$DEST" "$BASE" <<'PY'
 import hashlib
@@ -46,10 +46,10 @@ def fetch(rel, expected):
 
 
 # Authenticate the manifest before using any of its paths, including on mirrors.
-manifest_path = fetch("echo-model.json", "384a0a15ba889addeddcebe8f57764282cdbb4b5450c4a2fba555e182605c7fb")
+manifest_path = fetch("echo-model.json", "59d2368e0230092d7c8f22cae5d0b402c446c50b9ab90e6374fd20b68ded649d")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 fetch("LICENSE", "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e")
-fetch("SOURCE.txt", "044838bcb39bfa695c92ea02ee4b3ba08fe26574ea8a7a8e98ef85b849fce7f2")
+fetch("SOURCE.txt", "00f4d4c6127959068ec73df6dba6c2cccb71d4ae69736e170ca64f774621fd70")
 for entry in manifest["files"]:
     fetch(entry["path"], entry["sha256"])
 print(f"Verified {len(manifest['files'])} model files. Bundle ready at {root}")

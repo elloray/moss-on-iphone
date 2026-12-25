@@ -1,28 +1,65 @@
+import Darwin
 import Foundation
 
-/// Zero-copy `mmap` reader for per-row symmetric int8 + FP16 scale `embed_tokens.safetensors`
-/// (~148.7 MiB on disk, < 3 MiB resident RAM during active decoding).
+/// Bounded-RAM row-wise `pread` + SIMD8 reader for per-row symmetric int8 + FP16 scale
+/// `embed_tokens.safetensors` (~148.7 MiB on disk, ~304 KiB resident FP16 scales in RAM,
+/// zero per-token heap allocation). Avoids `Data(mappedIfSafe)` heuristics that can fall back
+/// to copying the full 149 MiB file into dirty memory under tight iOS background budgets.
 public final class MossMappedEmbeddings: Sendable {
-    private let data: Data
+    private let fd: Int32
+    private let scales: Data
     private let weightOffset: Int
-    private let scaleOffset: Int
     public let vocabSize: Int
     public let hiddenSize: Int
 
+    private static func preadExact(fd: Int32, into dst: UnsafeMutableRawPointer, offset: Int, count: Int) throws {
+        var completed = 0
+        while completed < count {
+            let n = Darwin.pread(fd, dst.advanced(by: completed), count - completed, off_t(offset + completed))
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else {
+                throw MossASRError.invalidEmbeddings("Short read while reading embedding bytes.")
+            }
+            completed += n
+        }
+    }
+
+    private static func readData(fd: Int32, offset: Int, count: Int) throws -> Data {
+        var buffer = Data(count: count)
+        try buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else {
+                throw MossASRError.invalidEmbeddings("Failed to allocate embedding buffer.")
+            }
+            try preadExact(fd: fd, into: base, offset: offset, count: count)
+        }
+        return buffer
+    }
+
     public init(url: URL) throws {
-        let mapped = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard mapped.count > 8 else {
+        let opened = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard opened >= 0 else {
+            throw MossASRError.invalidEmbeddings("Cannot open \(url.lastPathComponent).")
+        }
+        var didInit = false
+        defer { if !didInit { close(opened) } }
+
+        var st = stat()
+        guard fstat(opened, &st) == 0, st.st_size > 8 else {
             throw MossASRError.invalidEmbeddings("File is truncated (< 8 bytes).")
         }
-        let headerLen = mapped.withUnsafeBytes { raw -> Int in
-            let rawLen = UInt64(littleEndian: raw.load(as: UInt64.self))
-            return rawLen > UInt64(mapped.count) ? -1 : Int(rawLen)
+        let length = UInt64(st.st_size)
+        guard length <= UInt64(Int.max) else {
+            throw MossASRError.invalidEmbeddings("Embedding file exceeds supported size.")
         }
-        let dataBase = 8 + headerLen
-        guard headerLen > 0, dataBase <= mapped.count else {
+
+        let headerPrefix = try Self.readData(fd: opened, offset: 0, count: 8)
+        let rawLen = headerPrefix.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+        guard rawLen > 0, rawLen <= length - 8, rawLen <= 1_048_576 else {
             throw MossASRError.invalidEmbeddings("Invalid safetensors header length.")
         }
-        let headerData = mapped.subdata(in: 8..<dataBase)
+        let headerLen = Int(rawLen)
+        let dataBase = 8 + headerLen
+        let headerData = try Self.readData(fd: opened, offset: 8, count: headerLen)
         guard let json = try JSONSerialization.jsonObject(with: headerData) as? [String: Any],
               let wInfo = json["weight"] as? [String: Any],
               let sInfo = json["scale"] as? [String: Any],
@@ -37,29 +74,40 @@ public final class MossMappedEmbeddings: Sendable {
         }
         let v = wShape[0]
         let h = wShape[1]
-        guard wOff[0] >= 0, sOff[0] >= 0,
+        let remaining = Int(length) - dataBase
+        guard wOff[0] >= 0, sOff[0] >= 0, wOff[1] >= 0, sOff[1] >= 0,
+              wOff[1] <= remaining, sOff[1] <= remaining,
+              v <= remaining / h, v <= remaining / 2,
               wOff[1] - wOff[0] == v * h,
               sOff[1] - sOff[0] == v * 2,
-              dataBase + wOff[1] <= mapped.count,
-              dataBase + sOff[1] <= mapped.count else {
+              wOff[1] <= sOff[0] || sOff[1] <= wOff[0] else {
             throw MossASRError.invalidEmbeddings("Tensor byte offsets exceed file bounds.")
         }
-        self.data = mapped
+        self.scales = try Self.readData(fd: opened, offset: dataBase + sOff[0], count: v * 2)
+        self.fd = opened
         self.weightOffset = dataBase + wOff[0]
-        self.scaleOffset = dataBase + sOff[0]
         self.vocabSize = v
         self.hiddenSize = h
+        didInit = true
+    }
+
+    deinit {
+        close(fd)
     }
 
     /// Dequantizes row `tokenId` directly into `dst` (`hiddenSize` contiguous `Float16` elements).
     public func writeEmbedding(tokenId: Int32, to dst: UnsafeMutablePointer<Float16>) {
         let tid = max(0, min(vocabSize - 1, Int(tokenId)))
         let h = hiddenSize
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            let sPtr = base.advanced(by: scaleOffset + tid * 2).assumingMemoryBound(to: Float16.self)
-            let scale = Float(sPtr.pointee)
-            let wPtr = base.advanced(by: weightOffset + tid * h).assumingMemoryBound(to: Int8.self)
+        let scale = Float(scales.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: tid * 2, as: Float16.self) })
+        let rowOffset = weightOffset + tid * h
+        let ok: Bool = withUnsafeTemporaryAllocation(of: Int8.self, capacity: h) { rowBuf in
+            guard let wPtr = rowBuf.baseAddress else { return false }
+            do {
+                try Self.preadExact(fd: fd, into: UnsafeMutableRawPointer(wPtr), offset: rowOffset, count: h)
+            } catch {
+                return false
+            }
             let vecCount = h & ~7
             let scaleVec = SIMD8<Float>(repeating: scale)
             var i = 0
@@ -83,6 +131,10 @@ public final class MossMappedEmbeddings: Sendable {
                 dst[i] = Float16(Float(wPtr[i]) * scale)
                 i &+= 1
             }
+            return true
+        }
+        if !ok {
+            for i in 0..<h { dst[i] = 0 }
         }
     }
 }

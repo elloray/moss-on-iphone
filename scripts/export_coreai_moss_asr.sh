@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end export script for OpenMOSS-Team/MOSS-Transcribe-Diarize (0.9B) -> Apple Core AI ANE bundle.
+# End-to-end export script for OpenMOSS-Team/MOSS-Transcribe-Diarize (0.9B) -> Apple Core AI ANE v3 bundle.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,10 +18,14 @@ if [ "$context" != 1024 ] && [ "$context" != 2048 ] && [ "$context" != 4096 ]; t
 fi
 
 encoder_bits="${MOSS_ENCODER_BITS:-6}"
+encoder_ffn_bits="${MOSS_ENCODER_FFN_BITS:-0}"
+encoder_attention="${MOSS_ENCODER_ATTENTION:-key}"
+encoder_head_group="${MOSS_ENCODER_HEAD_GROUP:-1}"
 backbone_bits="${MOSS_BACKBONE_BITS:-6}"
 ffn_bits="${MOSS_FFN_BITS:-4}"
 lm_head_bits="${MOSS_LM_HEAD_BITS:-6}"
 export_topk="${MOSS_EXPORT_TOPK:-3}"
+prefill_max_q="${MOSS_PREFILL_MAX_Q:-128}"
 workers="${MOSS_EXPORT_WORKERS:-4}"
 
 apple="${COREAI_MODELS_DIR:-$repo/build/deps/coreai-models-$apple_rev}"
@@ -62,10 +66,14 @@ fi
             --output-dir "$out" \
             --context "$context" \
             --encoder-bits "$encoder_bits" \
+            --encoder-ffn-bits "$encoder_ffn_bits" \
+            --encoder-attention "$encoder_attention" \
+            --encoder-head-group "$encoder_head_group" \
             --backbone-bits "$backbone_bits" \
             --ffn-bits "$ffn_bits" \
             --lm-head-bits "$lm_head_bits" \
             --export-topk "$export_topk" \
+            --prefill-max-q "$prefill_max_q" \
             --workers "$workers"
     else
         env -u VIRTUAL_ENV uv run --frozen --no-dev python -u \
@@ -76,12 +84,16 @@ fi
             --output-dir "$out" \
             --context "$context" \
             --encoder-bits "$encoder_bits" \
+            --encoder-ffn-bits "$encoder_ffn_bits" \
+            --encoder-attention "$encoder_attention" \
+            --encoder-head-group "$encoder_head_group" \
             --backbone-bits "$backbone_bits" \
             --ffn-bits "$ffn_bits" \
             --lm-head-bits "$lm_head_bits" \
             --export-topk "$export_topk" \
+            --prefill-max-q "$prefill_max_q" \
             --workers "$workers"
     fi
 )
 
-echo "MOSS Core AI ANE bundle exported to: $out"
+echo "MOSS Core AI ANE v3 bundle exported to: $out"

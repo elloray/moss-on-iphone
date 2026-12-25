@@ -416,4 +416,33 @@ final class MossCoreAITests: XCTestCase {
         XCTAssertEqual(res.lowConfidenceHints.first?.alternatives.first?.text, "象")
         XCTAssertEqual(res.lowConfidenceHints.first?.contextSnippet, "在赏向街")
     }
+
+    func testTokenizerParsesTypedPairMergesAndLegacyStringMerges() throws {
+        let pairJSON = """
+        {
+          "added_tokens": [
+            {"id": 151643, "content": "<|endoftext|>", "special": true},
+            {"id": 151644, "content": "<|im_start|>", "special": true},
+            {"id": 151645, "content": "<|im_end|>", "special": true},
+            {"id": 151669, "content": "<|audio_start|>", "special": true},
+            {"id": 151670, "content": "<|audio_end|>", "special": true},
+            {"id": 151671, "content": "<|audio_pad|>", "special": true}
+          ],
+          "model": {
+            "vocab": {"a": 1, "b": 2, "ab": 3},
+            "merges": [["a", "b"]]
+          }
+        }
+        """
+        let legacyJSON = pairJSON.replacingOccurrences(of: #"["a", "b"]"#, with: #""a b""#)
+
+        let typedTok = try MossTokenizer(tokenizerJSONData: Data(pairJSON.utf8))
+        let legacyTok = try MossTokenizer(tokenizerJSONData: Data(legacyJSON.utf8))
+        XCTAssertEqual(typedTok.encode("ab"), [3])
+        XCTAssertEqual(legacyTok.encode("ab"), [3])
+        XCTAssertEqual(typedTok.decode([3]), "ab")
+        XCTAssertEqual(legacyTok.decode([3]), "ab")
+        XCTAssertEqual(typedTok.audioPadID, 151671)
+        _ = MossTokenizer.releaseCachedTokenizers()
+    }
 }

@@ -12,6 +12,17 @@ public final class MossTokenizer: @unchecked Sendable {
     }
     private static let cacheLock = OSAllocatedUnfairLock(initialState: [CacheKey: MossTokenizer]())
 
+    /// Drops cached tokenizers on memory warnings without invalidating any active engine reference.
+    @discardableResult
+    public static func releaseCachedTokenizers() -> Int {
+        let held = cacheLock.withLock { store -> [CacheKey: MossTokenizer] in
+            let old = store
+            store = [:]
+            return old
+        }
+        return held.count
+    }
+
     /// Returns a process-cached tokenizer for `tokenizerJSONURL`, avoiding re-parsing the ~11 MB
     /// `tokenizer.json` (151k vocab + 151k BPE merges + regex) across repeated engine loads.
     public static func cached(tokenizerJSONURL: URL) throws -> MossTokenizer {
@@ -53,12 +64,65 @@ public final class MossTokenizer: @unchecked Sendable {
     private static let qwenSplitPattern =
         #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
 
-    public convenience init(tokenizerJSONURL: URL) throws {
-        let data = try Data(contentsOf: tokenizerJSONURL)
-        try self.init(tokenizerJSONData: data)
+    private typealias Tables = (
+        vocab: [String: Int32],
+        reverse: [Int32: String],
+        added: [String: Int32],
+        special: Set<Int32>,
+        ranks: [String: Int]
+    )
+
+    /// Fast typed decoder for standard Hugging Face `tokenizer.json` (two-string merge pairs).
+    /// Avoids building an intermediate Objective-C `JSONSerialization` tree (~2x faster cold parse).
+    private struct TypedTables: Decodable {
+        private enum Key: String, CodingKey { case model, vocab, merges, added_tokens }
+        private struct AddedToken: Decodable {
+            let id: Int32
+            let content: String
+            let special: Bool
+        }
+
+        let value: Tables
+
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Key.self)
+            let model = try root.nestedContainer(keyedBy: Key.self, forKey: .model)
+            var vocab = try model.decode([String: Int32].self, forKey: .vocab)
+            let tokens = (try root.decodeIfPresent([AddedToken].self, forKey: .added_tokens)) ?? []
+            var reverse = [Int32: String]()
+            reverse.reserveCapacity(vocab.count + tokens.count)
+            for (text, id) in vocab {
+                guard reverse.updateValue(text, forKey: id) == nil else {
+                    throw MossASRError.invalidTokenizer("Duplicate token ID in tokenizer.json.")
+                }
+            }
+            var added = [String: Int32]()
+            added.reserveCapacity(tokens.count)
+            var special = Set<Int32>()
+            for token in tokens {
+                vocab[token.content] = token.id
+                added[token.content] = token.id
+                reverse[token.id] = token.content
+                if token.special { special.insert(token.id) }
+            }
+            var merges = try model.nestedUnkeyedContainer(forKey: .merges)
+            var ranks = [String: Int]()
+            ranks.reserveCapacity(merges.count ?? 0)
+            while !merges.isAtEnd {
+                let index = merges.currentIndex
+                var pair = try merges.nestedUnkeyedContainer()
+                let left = try pair.decode(String.self)
+                let right = try pair.decode(String.self)
+                guard pair.isAtEnd else {
+                    throw MossASRError.invalidTokenizer("Invalid merge pair in tokenizer.json.")
+                }
+                ranks[left + " " + right] = index
+            }
+            value = (vocab, reverse, added, special, ranks)
+        }
     }
 
-    public init(tokenizerJSONData data: Data) throws {
+    private static func fallbackTables(_ data: Data) throws -> Tables {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let model = root["model"] as? [String: Any],
               let rawVocab = model["vocab"] as? [String: Any],
@@ -103,6 +167,26 @@ public final class MossTokenizer: @unchecked Sendable {
                 ranks[line] = idx
             }
         }
+        return (vocabMap, revMap, addedMap, specialSet, ranks)
+    }
+
+    public convenience init(tokenizerJSONURL: URL) throws {
+        let data = try Data(contentsOf: tokenizerJSONURL)
+        try self.init(tokenizerJSONData: data)
+    }
+
+    public init(tokenizerJSONData data: Data) throws {
+        let tables: Tables
+        if let typed = try? JSONDecoder().decode(TypedTables.self, from: data) {
+            tables = typed.value
+        } else {
+            tables = try Self.fallbackTables(data)
+        }
+        let vocabMap = tables.vocab
+        let revMap = tables.reverse
+        let addedMap = tables.added
+        let specialSet = tables.special
+        let ranks = tables.ranks
 
         // Build GPT-2 reversible byte <-> unicode tables
         var bs = [Int]()
